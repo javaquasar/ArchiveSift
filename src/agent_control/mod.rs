@@ -387,6 +387,8 @@ impl SearchArgs {
             creators: self.creators.clone(),
             studios: self.studios.clone(),
             manufacturers: Vec::new(),
+            knife: Default::default(),
+            extension_filters: Vec::new(),
             catalog_profile: None,
             categories: self.categories.clone(),
             channels: self.channels.clone(),

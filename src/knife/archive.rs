@@ -109,6 +109,11 @@ impl ArchiveKnife {
         for (field, kind, label) in [
             ("priceAtParse", "archived_price", "Archived price"),
             ("bladeLengthMm", "blade_length_mm", "Blade length (mm)"),
+            (
+                "bladeThicknessMm",
+                "blade_thickness_mm",
+                "Blade thickness (mm)",
+            ),
             ("weightG", "weight_g", "Weight (g)"),
             (
                 "availableAtParse",

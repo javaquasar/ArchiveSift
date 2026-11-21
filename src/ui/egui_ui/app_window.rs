@@ -17,12 +17,13 @@ use super::storage_settings::StorageSettingsEditor;
 use super::texture_cache::SizedLruCache;
 pub(crate) use super::LivePresets;
 use crate::app::{AppConfig, PreviewOpenMode};
+use crate::db::KnifeFilterOptions;
 use crate::fs::structured::actor_folder_name;
 use crate::models::{
-    DateBrowseDirection, DateGroup, DateGroupCursor, DateGroupPage, DeleteMode, PageKind,
-    QueueFailureKind, SearchCursor, SearchImageResult, SearchPageSummary, SearchQuery,
-    SearchResultPage, TorrentFacet, TorrentImage, UrlQueueDecision, UrlQueueOutcome,
-    UrlQueueReport,
+    DateBrowseDirection, DateGroup, DateGroupCursor, DateGroupPage, DeleteMode,
+    ExtensionFilterScope, PageKind, QueueFailureKind, SearchCursor, SearchImageResult,
+    SearchPageSummary, SearchQuery, SearchResultPage, TorrentFacet, TorrentImage, UrlQueueDecision,
+    UrlQueueOutcome, UrlQueueReport,
 };
 use crate::scraper::ScraperRegistry;
 use crate::ui::{truncate, QueueProgress, SearchRefresh, UiCommand, UiLog};
@@ -91,6 +92,7 @@ struct SearchForm {
     categories: String,
     studios: String,
     manufacturers: String,
+    knife: crate::models::KnifeFilters,
     channels: String,
     favorites_only: bool,
 }
@@ -121,6 +123,8 @@ impl SearchForm {
                 .map(str::to_owned)
                 .into_iter()
                 .collect(),
+            knife: self.knife.clone(),
+            extension_filters: Vec::new(),
             channels: split_filter_values(&self.channels),
             favorites_only: self.favorites_only,
             page_id: None,
@@ -234,7 +238,8 @@ pub struct AppWindow {
     actor_suggestions: Vec<String>,
     category_suggestions: Vec<String>,
     studio_suggestions: Vec<String>,
-    manufacturer_suggestions: Vec<String>,
+    pub(super) knife_filter_options: KnifeFilterOptions,
+    extension_filters: super::extension_filters::ExtensionFiltersUi,
     last_tag_query: String,
     last_actor_query: String,
     last_category_query: String,
@@ -396,7 +401,8 @@ impl AppWindow {
             actor_suggestions: Vec::new(),
             category_suggestions: Vec::new(),
             studio_suggestions: Vec::new(),
-            manufacturer_suggestions: Vec::new(),
+            knife_filter_options: KnifeFilterOptions::default(),
+            extension_filters: Default::default(),
             last_tag_query: String::new(),
             last_actor_query: String::new(),
             last_category_query: String::new(),
@@ -699,12 +705,6 @@ impl AppWindow {
         }
         if last_comma_token(&self.edit_category_input) == query {
             self.edit_category_suggestions = suggestions;
-        }
-    }
-
-    pub fn set_manufacturer_suggestions(&mut self, query: &str, suggestions: Vec<String>) {
-        if self.search_form.manufacturers.trim() == query {
-            self.manufacturer_suggestions = suggestions;
         }
     }
 
@@ -1521,6 +1521,7 @@ impl AppWindow {
 
     pub(super) fn invalidate_library_sites(&mut self) {
         self.library_sites = None;
+        self.extension_filters.invalidate_options();
     }
 
     pub(super) fn page_download_finished(&mut self, url: &str, message: &str, show_result: bool) {
@@ -2078,7 +2079,10 @@ impl AppWindow {
                 .show(ctx, |ui| {
                     self.render_search_filters(ui);
                     if ui
-                        .add_enabled(!self.running, egui::Button::new("Apply filters"))
+                        .add_enabled(
+                            !self.running && self.validate_image_filters().is_ok(),
+                            egui::Button::new("Apply filters"),
+                        )
                         .clicked()
                     {
                         self.start_image_search();
@@ -2826,7 +2830,22 @@ impl AppWindow {
     // ── Search filters ────────────────────────────────────────────────────────
 
     fn start_image_search(&mut self) {
-        self.run_image_query(self.search_form.to_query());
+        if let Err(error) = self.validate_image_filters() {
+            self.error = Some(error);
+            return;
+        }
+        self.run_image_query(self.draft_image_query());
+    }
+
+    fn validate_image_filters(&self) -> Result<(), String> {
+        self.search_form.knife.validate()?;
+        self.extension_filters.validate()
+    }
+
+    fn draft_image_query(&self) -> SearchQuery {
+        let mut query = self.search_form.to_query();
+        query.extension_filters = self.extension_filters.active();
+        query
     }
 
     fn run_image_query(&mut self, query: SearchQuery) {
@@ -2863,7 +2882,7 @@ impl AppWindow {
         });
     }
 
-    fn render_image_source_selector(&mut self, ui: &mut egui::Ui) {
+    fn render_image_source_selector(&mut self, ui: &mut egui::Ui, registry: &ScraperRegistry) {
         let site = &mut self.search_form.site_key;
         let profile = &mut self.search_form.catalog_profile;
         let label = if !profile.is_empty() {
@@ -2885,16 +2904,21 @@ impl AppWindow {
                     site.clear();
                     profile.clear();
                 }
-                for key in &self.library_profiles {
+                let profiles: std::collections::BTreeSet<_> = self
+                    .library_profiles
+                    .iter()
+                    .map(String::as_str)
+                    .chain(registry.search_filter_profiles())
+                    .collect();
+                for key in profiles {
                     if ui
                         .selectable_label(profile == key, format!("{} (group)", profile_name(key)))
                         .clicked()
                     {
-                        profile.clone_from(key);
+                        *profile = key.to_owned();
                         site.clear();
                     }
                 }
-                let registry = ScraperRegistry::with_all_scrapers();
                 let saved_sites = self.library_sites.as_deref().unwrap_or_default();
                 let new_sites: std::collections::BTreeSet<_> = registry
                     .list_site_keys()
@@ -2912,7 +2936,9 @@ impl AppWindow {
 
     fn render_image_search_controls(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_width();
-        let draft = self.search_form.to_query();
+        let registry = ScraperRegistry::with_all_scrapers();
+        self.sync_extension_filters(&registry);
+        let draft = self.draft_image_query();
         let count = image_filter_count(&draft);
         let dirty = draft != self.applied_search;
         ui.horizontal_wrapped(|ui| {
@@ -2921,7 +2947,12 @@ impl AppWindow {
                     .hint_text("Search images")
                     .desired_width((available * 0.32).clamp(115.0, 320.0)),
             );
-            self.render_image_source_selector(ui);
+            self.render_image_source_selector(ui, &registry);
+            if self.search_form.site_filter() != draft.site_key
+                || self.search_form.profile_filter() != draft.catalog_profile
+            {
+                self.sync_extension_filters(&registry);
+            }
             let tags = ui.add(
                 egui::TextEdit::singleline(&mut self.search_form.tags)
                     .hint_text("Tags")
@@ -2999,7 +3030,7 @@ impl AppWindow {
         if filter_count > 0 {
             let mut removed = false;
             let chips_enabled = !self.running
-                && (self.date_browse_active || self.search_form.to_query() == self.applied_search);
+                && (self.date_browse_active || self.draft_image_query() == self.applied_search);
             ui.add_enabled_ui(chips_enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.weak("Applied");
@@ -3037,11 +3068,22 @@ impl AppWindow {
                             removed |= filter_value_chips(ui, label, field, values, &mut remaining);
                         }
                         for manufacturer in &query.manufacturers {
-                            if filter_chip(ui, "Manufacturer", manufacturer, &mut remaining) {
+                            if filter_chip(ui, "Brand", manufacturer, &mut remaining) {
                                 self.search_form.manufacturers.clear();
                                 removed = true;
                             }
                         }
+                        removed |= super::knife_filters::render_chips(
+                            ui,
+                            &query.knife,
+                            &mut self.search_form.knife,
+                            &mut remaining,
+                        );
+                        removed |= self.extension_filters.render_chips(
+                            ui,
+                            &query.extension_filters,
+                            &mut remaining,
+                        );
                         for value in &query.creators {
                             if filter_chip(ui, "Creator", value, &mut remaining) {
                                 self.search_form.creators.remove(value);
@@ -3061,12 +3103,25 @@ impl AppWindow {
                 })
             });
             if removed {
+                self.sync_extension_filters(&registry);
                 self.clear_search_suggestions();
                 if !self.date_browse_active {
                     self.start_image_search();
                 }
             }
         }
+    }
+
+    fn sync_extension_filters(&mut self, registry: &ScraperRegistry) {
+        let scope = ExtensionFilterScope::from_source(
+            &self.search_form.site_key,
+            &self.search_form.catalog_profile,
+        );
+        let fields = scope
+            .as_ref()
+            .map(|scope| registry.search_filter_fields(scope))
+            .unwrap_or_default();
+        self.extension_filters.sync(scope, fields);
     }
 
     fn clear_search_suggestions(&mut self) {
@@ -3078,10 +3133,25 @@ impl AppWindow {
         self.last_actor_query.clear();
         self.last_category_query.clear();
         self.last_studio_query.clear();
-        self.manufacturer_suggestions.clear();
     }
 
     fn render_search_filters(&mut self, ui: &mut egui::Ui) {
+        self.extension_filters
+            .render(ui, &self.config.database_path);
+        let knives_selected = self.search_form.catalog_profile == crate::knife::PROFILE;
+        let render_knives = |ui: &mut egui::Ui| {
+            super::knife_filters::render(
+                ui,
+                &mut self.search_form.manufacturers,
+                &mut self.search_form.knife,
+                &self.knife_filter_options,
+            );
+        };
+        if knives_selected {
+            ui.group(render_knives);
+        } else {
+            ui.collapsing("Knives", render_knives);
+        }
         let label_width = 112.0;
         let row_height = ui.spacing().interact_size.y;
         let field_width = search_filter_field_width(
@@ -3183,31 +3253,6 @@ impl AppWindow {
                     ui.end_row();
                 }
 
-                search_filter_label(ui, "Manufacturers", label_width, row_height);
-                let resp = ui.add_sized(
-                    field_size,
-                    egui::TextEdit::singleline(&mut self.search_form.manufacturers),
-                );
-                if resp.changed() {
-                    self.manufacturer_suggestions.clear();
-                    let query = self.search_form.manufacturers.trim().to_owned();
-                    if !query.is_empty() {
-                        self.pending_command = Some(UiCommand::SuggestManufacturers {
-                            database_path: self.config.database_path.clone(),
-                            query,
-                        });
-                    }
-                }
-                ui.end_row();
-                if !self.manufacturer_suggestions.is_empty() {
-                    search_filter_label(ui, "", label_width, row_height);
-                    if let Some(name) = suggestion_choice(ui, &self.manufacturer_suggestions) {
-                        self.search_form.manufacturers = name;
-                        self.manufacturer_suggestions.clear();
-                    }
-                    ui.end_row();
-                }
-
                 search_filter_label(ui, "Director / Author", label_width, row_height);
                 if let Some(command) =
                     self.search_form
@@ -3237,6 +3282,7 @@ impl AppWindow {
             ui.add(egui::DragValue::new(&mut self.config.search_columns).range(1..=10));
             if ui.button("Reset filters").clicked() {
                 self.search_form = SearchForm::default();
+                self.extension_filters.clear_values();
                 self.clear_search_suggestions();
             }
         });
@@ -4994,6 +5040,67 @@ mod tests {
         )
     }
 
+    #[test]
+    fn knife_search_renders_controls_and_rejects_reversed_ranges() {
+        use crate::models::{BladeRange, KnifeKind};
+
+        let mut window = test_window();
+        window.search_form.catalog_profile = "knife".into();
+        window.knife_filter_options = KnifeFilterOptions {
+            brands: vec!["Example Forge".into()],
+            steels: vec!["CPM S35VN".into()],
+        };
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| window.render_search_filters(ui));
+        });
+        let labels = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for label in [
+            "Choose brand",
+            "Choose steel",
+            "Knife type",
+            "Blade length (mm)",
+            "Blade thickness (mm)",
+        ] {
+            assert!(
+                labels.contains(&label),
+                "Missing filter {label}: {labels:?}"
+            );
+        }
+
+        window.search_form.manufacturers = "Example Forge".into();
+        window.search_form.knife.steel = "CPM S35VN".into();
+        window.search_form.knife.kind = Some(KnifeKind::Fixed);
+        window.search_form.knife.length = BladeRange {
+            min: "110".into(),
+            max: "90".into(),
+        };
+        window.search_form.knife.thickness.max = "4,5".into();
+        window.start_image_search();
+        assert!(window
+            .error
+            .as_ref()
+            .is_some_and(|error| error.starts_with("Blade length")));
+        assert!(window.take_command().is_none());
+
+        window.search_form.knife.length.max = "120".into();
+        window.start_image_search();
+        let Some(UiCommand::Search { query, .. }) = window.take_command() else {
+            panic!("Expected an image search");
+        };
+        assert_eq!(query.manufacturers, ["Example Forge"]);
+        assert_eq!(query.knife, window.search_form.knife);
+        assert_eq!(image_filter_count(&query), 6);
+        assert!(window.error.is_none());
+    }
+
     fn date_group(page_id: i64) -> DateGroup {
         DateGroup {
             page_id,
@@ -6204,6 +6311,8 @@ fn image_filter_count(query: &SearchQuery) -> usize {
         + query.categories.len()
         + query.studios.len()
         + query.manufacturers.len()
+        + query.knife.count()
+        + query.extension_filters.len()
         + query.channels.len()
         + usize::from(query.favorites_only)
 }

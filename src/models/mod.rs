@@ -105,10 +105,49 @@ pub struct SearchQuery {
     pub categories: Vec<String>,
     pub studios: Vec<String>,
     pub manufacturers: Vec<String>,
+    pub knife: KnifeFilters,
+    pub extension_filters: Vec<ExtensionSearchFilter>,
     pub channels: Vec<String>,
     pub favorites_only: bool,
     /// When set, restrict results to images belonging to this specific page.
     pub page_id: Option<i64>,
+}
+
+mod extension_search;
+pub(crate) use extension_search::{parse_number as parse_search_number, ExtensionFilterScope};
+pub use extension_search::{ExtensionFilterValue, ExtensionSearchFilter};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KnifeFilters {
+    pub steel: String,
+    pub kind: Option<KnifeKind>,
+    pub length: BladeRange,
+    pub thickness: BladeRange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnifeKind {
+    Folding,
+    Fixed,
+    Kitchen,
+}
+
+impl KnifeKind {
+    pub(crate) const ALL: [Self; 3] = [Self::Folding, Self::Fixed, Self::Kitchen];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Folding => "Folding",
+            Self::Fixed => "Fixed blade",
+            Self::Kitchen => "Kitchen",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BladeRange {
+    pub min: String,
+    pub max: String,
 }
 
 /// A source page record with aggregate statistics, used for date-group browsing.

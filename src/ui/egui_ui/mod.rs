@@ -6,9 +6,11 @@ mod background_executor;
 mod coalescing_worker;
 mod creator_filter;
 mod download_status;
+mod extension_filters;
 mod extensions_manager;
 mod icon;
 mod image_access;
+mod knife_filters;
 mod knife_import;
 mod peerlume;
 mod preview_loader;
@@ -31,7 +33,9 @@ use futures::StreamExt;
 use crate::agent_control::{wire::ErrorCode as AgentError, AgentSession};
 use crate::app::AppConfig;
 use crate::clipboard_listener::{spawn_clipboard_watcher, ClipboardEvent};
-use crate::db::{Database, FileDownloadStore, ImageLocalPathUpdate, QueryCancellation};
+use crate::db::{
+    Database, FileDownloadStore, ImageLocalPathUpdate, NumberField, QueryCancellation,
+};
 use crate::fs::StructuredDirectoryStrategy;
 use crate::models::{
     DateBrowseDirection, DateGroupCursor, DateGroupPage, DeleteMode, SearchCursor,
@@ -83,7 +87,6 @@ enum SuggestionKind {
     Actor,
     Category,
     Studio,
-    Manufacturer,
     Creator,
     Torrent(TorrentFacet),
 }
@@ -96,7 +99,6 @@ impl SuggestionKind {
             Self::Category => "category",
             Self::Studio => "studio",
             Self::Creator => "creator",
-            Self::Manufacturer => "manufacturer",
             Self::Torrent(facet) => facet.kind(),
         }
     }
@@ -307,11 +309,6 @@ fn suggestion_worker(
                 query: job.query,
                 results,
             },
-            SuggestionKind::Manufacturer => WorkerState::ManufacturerSuggestions {
-                database_path,
-                query: job.query,
-                results,
-            },
             SuggestionKind::Creator => WorkerState::CreatorSuggestions {
                 database_path,
                 query: job.query,
@@ -380,12 +377,38 @@ impl DesktopApp {
         // entries that were fully persisted before a previous unclean exit.
         let db = Database::new(&app.window.config.database_path);
         let _ = app.queue_service.prune_processed(&db);
+        app.start_blade_index();
 
         if recover {
             app.window.recover_torrent_operations(&app.repaint_context);
         }
 
         app
+    }
+
+    fn start_blade_index(&self) {
+        let path = &self.window.config.database_path;
+        if std::path::Path::new(path).is_file() {
+            self.start_numeric_index(path, NumberField::BLADE_FIELDS.into());
+        }
+    }
+
+    fn start_numeric_index(&self, database_path: &str, fields: Vec<NumberField>) {
+        if fields.is_empty() {
+            return;
+        }
+        let database = Database::new(database_path);
+        let Some(backfill) = database.reserve_number_backfill(fields) else {
+            return;
+        };
+        let log = self.window.log.clone();
+        if let Err(error) = spawn_background(move || {
+            if let Err(error) = backfill.run() {
+                log.push(format!("Could not build the numeric search index: {error}"));
+            }
+        }) {
+            self.window.log.push(error);
+        }
     }
 
     fn set_agent_access(&mut self, enabled: bool, allow_downloads: bool, rotate: bool) {
@@ -773,6 +796,7 @@ impl DesktopApp {
                 let log = self.window.log.clone();
                 log.push("Storage settings saved and applied.");
                 self.window.apply_storage_config(config);
+                self.start_blade_index();
                 crate::scraper::global_registry()
                     .configure_settings(self.window.config.extension_settings.clone());
             }
@@ -942,6 +966,7 @@ impl DesktopApp {
         append: bool,
     ) {
         self.cancel_metadata();
+        self.start_numeric_index(&database_path, NumberField::for_query(&query));
         let window = &mut self.window;
         window.running = true;
         window.error = None;
@@ -1454,6 +1479,7 @@ impl DesktopApp {
                 WorkerState::LibrarySitesLoaded {
                     database_path,
                     result,
+                    knife_options,
                 } => {
                     if self.window.config.database_path == database_path {
                         match result {
@@ -1464,6 +1490,13 @@ impl DesktopApp {
                                 .window
                                 .log
                                 .push(format!("Could not read library sources: {error}")),
+                        }
+                        match knife_options {
+                            Ok(options) => self.window.knife_filter_options = options,
+                            Err(error) => self
+                                .window
+                                .log
+                                .push(format!("Could not read knife filters: {error}")),
                         }
                     }
                 }
@@ -1555,15 +1588,6 @@ impl DesktopApp {
                 WorkerState::StudioSuggestions { query, results } => {
                     let w = &mut self.window;
                     w.set_studio_suggestions(&query, results);
-                }
-                WorkerState::ManufacturerSuggestions {
-                    database_path,
-                    query,
-                    results,
-                } => {
-                    if database_path == self.window.config.database_path {
-                        self.window.set_manufacturer_suggestions(&query, results);
-                    }
                 }
                 WorkerState::CreatorSuggestions {
                     database_path,
@@ -1849,19 +1873,6 @@ impl DesktopApp {
                     database_path,
                     query,
                 } => self.start_category_suggestions(database_path, query),
-                UiCommand::SuggestManufacturers {
-                    database_path,
-                    query,
-                } => {
-                    self.suggestion_worker.submit(
-                        SuggestionKind::Manufacturer,
-                        SuggestionJob {
-                            database_path,
-                            query,
-                            kind: SuggestionKind::Manufacturer,
-                        },
-                    );
-                }
                 UiCommand::SuggestStudios {
                     database_path,
                     query,
@@ -2203,6 +2214,9 @@ impl DesktopApp {
                 let _ = state_tx.send(WorkerState::LibrarySitesLoaded {
                     database_path,
                     result,
+                    knife_options: database
+                        .knife_filter_options()
+                        .map_err(|error| error.to_string()),
                 });
             }) {
                 self.window.log.push(error);
@@ -2338,6 +2352,7 @@ enum WorkerState {
     LibrarySitesLoaded {
         database_path: String,
         result: Result<(Vec<String>, Vec<String>), String>,
+        knife_options: Result<crate::db::KnifeFilterOptions, String>,
     },
     QueuedCardLoaded {
         database_path: String,
@@ -2377,11 +2392,6 @@ enum WorkerState {
         results: Vec<String>,
     },
     StudioSuggestions {
-        query: String,
-        results: Vec<String>,
-    },
-    ManufacturerSuggestions {
-        database_path: String,
         query: String,
         results: Vec<String>,
     },
@@ -2684,7 +2694,6 @@ fn run_suggestions(
     database.initialize()?;
     match kind {
         SuggestionKind::Creator => database.suggest_creators(&query, 8),
-        SuggestionKind::Manufacturer => database.suggest_knife_manufacturers(&query, 8),
         SuggestionKind::Torrent(facet) => database.suggest_torrent_facet(facet, &query, 8),
         _ => database.suggest_attribute_values(kind.database_kind(), &query, 8),
     }
@@ -3223,6 +3232,87 @@ mod startup_ui_tests {
         let mut app = DesktopApp::new(config, context.clone());
         app.agent_profile = root.path().join("app-config.json");
         (app, root, context)
+    }
+
+    #[test]
+    fn startup_backfills_saved_knife_dimensions_without_a_download_folder() {
+        use crate::models::{MetadataAttribute, ScrapedItem};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("existing.sqlite3");
+        let database = Database::new(&path);
+        database.initialize().unwrap();
+        let page = database
+            .upsert_scraped_item(&ScrapedItem {
+                page_url: "https://example.test/saved".into(),
+                title: "Saved knife".into(),
+                site_key: "example".into(),
+                raw_html: String::new(),
+                images: Vec::new(),
+                attributes: [
+                    ("catalog_profile", "knife"),
+                    ("manufacturer", "Example"),
+                    ("model", "Saved knife"),
+                    (
+                        "technical_details",
+                        "Blade length: 69 mm; Blade thickness: 4 mm",
+                    ),
+                ]
+                .into_iter()
+                .map(|(kind, value)| MetadataAttribute {
+                    kind: kind.into(),
+                    label: kind.into(),
+                    value: value.into(),
+                    source_url: None,
+                    is_female: None,
+                })
+                .collect(),
+            })
+            .unwrap();
+        let probe = rusqlite::Connection::open(&path).unwrap();
+        probe
+            .execute("DELETE FROM search_numeric_values", [])
+            .unwrap();
+
+        let app = DesktopApp::new(
+            AppConfig {
+                database_path: path.display().to_string(),
+                download_folder: String::new(),
+                clipboard_listener_enabled: false,
+                ..AppConfig::default()
+            },
+            egui::Context::default(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let ready: i64 = probe
+                .query_row(
+                    "SELECT count(*) FROM search_numeric_fields WHERE ready=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if ready == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "startup backfill did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut values = probe
+            .prepare(
+                "SELECT numeric_value FROM search_numeric_values WHERE page_id=?1 ORDER BY field_id",
+            )
+            .unwrap();
+        let values = values
+            .query_map([page.page_id], |row| row.get::<_, f64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(values, [69.0, 4.0]);
+        assert!(!app.window.config.has_download_folder());
     }
 
     #[test]

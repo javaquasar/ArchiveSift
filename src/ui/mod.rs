@@ -326,10 +326,6 @@ pub enum UiCommand {
         database_path: String,
         query: String,
     },
-    SuggestManufacturers {
-        database_path: String,
-        query: String,
-    },
     SuggestStudios {
         database_path: String,
         query: String,

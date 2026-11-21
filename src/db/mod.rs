@@ -1,6 +1,10 @@
 mod creators;
+mod extension_search;
 pub(crate) mod image_access;
 mod knife;
+pub(crate) use knife::KnifeFilterOptions;
+mod search_numbers;
+pub(crate) use search_numbers::NumberField;
 mod torrents;
 
 use std::collections::{HashMap, HashSet};
@@ -266,6 +270,7 @@ struct DatabaseRuntime {
     readers: Arc<ReadConnectionPool>,
     writer: Mutex<Option<Connection>>,
     creator_catalog: Mutex<creators::CatalogCache>,
+    number_backfills: Mutex<HashSet<NumberField>>,
 }
 
 struct ReadConnectionPool {
@@ -544,6 +549,7 @@ impl Database {
                     readers: Arc::new(ReadConnectionPool::new(path.clone(), READ_POOL_SIZE)),
                     writer: Mutex::new(None),
                     creator_catalog: Mutex::new(creators::CatalogCache::default()),
+                    number_backfills: Mutex::new(HashSet::new()),
                 });
                 runtimes.insert(path.clone(), Arc::clone(&runtime));
                 runtime
@@ -914,6 +920,7 @@ impl Database {
 
         torrents::initialize(&mut connection)?;
         knife::initialize(&connection)?;
+        search_numbers::initialize(&connection)?;
         image_access::initialize(&connection)?;
         let _ = connection.execute_batch("PRAGMA optimize;");
 
@@ -1823,11 +1830,39 @@ impl Database {
         load_metadata: bool,
         cancellation: Option<&QueryCancellation>,
     ) -> AppResult<SearchResultPage> {
+        if !NumberField::for_query(query).is_empty() {
+            self.initialize()?;
+        }
         let connection = self.connect()?;
         let _cancellation_guard = cancellation
             .map(|cancellation| cancellation.register(&connection))
             .transpose()?;
         let page_size = page_size.clamp(1, 500);
+
+        query.knife.validate()?;
+        let mut knife_filters = query.knife.clone();
+        let mut indexed_ranges = Vec::new();
+        for (field, range) in [
+            (NumberField::BladeLength, &mut knife_filters.length),
+            (NumberField::BladeThickness, &mut knife_filters.thickness),
+        ] {
+            if range.is_set() && field.is_ready(&connection)? {
+                indexed_ranges.push((field, range.bounds()?));
+                *range = Default::default();
+            }
+        }
+        let knife_pages = if knife_filters.count() == 0 {
+            None
+        } else {
+            let pages = knife::matching_pages(&connection, &knife_filters)?;
+            if pages.is_empty() {
+                return Ok(SearchResultPage {
+                    items: Vec::new(),
+                    next_cursor: None,
+                });
+            }
+            Some(serde_json::to_string(&pages)?)
+        };
 
         let normalized = query.text.trim().to_ascii_lowercase();
         let candidates = if normalized.chars().count() >= 3 {
@@ -1954,6 +1989,14 @@ impl Database {
         append_attribute_filter(&mut sql, &mut params, "category", &query.categories);
         append_attribute_filter(&mut sql, &mut params, "studio", &query.studios);
         knife::append_manufacturer_filter(&mut sql, &mut params, &query.manufacturers);
+        extension_search::append_filters(&connection, &mut sql, &mut params, query)?;
+        for (field, bounds) in indexed_ranges {
+            field.append_range(&mut sql, &mut params, bounds);
+        }
+        if let Some(pages) = knife_pages {
+            sql.push_str(" AND source_pages.id IN (SELECT value FROM json_each(?))");
+            params.push(pages);
+        }
         append_attribute_filter(&mut sql, &mut params, "channel", &query.channels);
         creators::append_filter(
             self,
@@ -3143,7 +3186,7 @@ fn refresh_page_search_index(transaction: &Transaction<'_>, page_id: i64) -> App
             operation: "refresh_page_search_index",
             source,
         })?;
-    Ok(())
+    search_numbers::refresh_page(transaction, page_id)
 }
 
 fn refresh_image_search_index(transaction: &Transaction<'_>, image_id: i64) -> AppResult<()> {

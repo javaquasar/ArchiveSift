@@ -1,5 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
+use archive_sift_scraper_api::search_filters::SearchFilterSchema;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -101,6 +102,8 @@ pub struct PluginManifest {
     pub allow_http: bool,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_filters: Option<SearchFilterSchema>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -164,6 +167,9 @@ impl PluginManifest {
             return Err("unsupported plugin manifest schema or scraper API".into());
         }
         semver::Version::parse(&self.version)?;
+        if let Some(filters) = &self.search_filters {
+            filters.validate()?;
+        }
         if !safe_id(&self.id) || !safe_id(&self.source_key) || self.display_name.trim().is_empty() {
             return Err("invalid plugin identity".into());
         }

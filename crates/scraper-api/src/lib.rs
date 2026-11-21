@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 mod json_budget;
+pub mod search_filters;
 pub mod settings_schema;
 mod wit_conversion;
 

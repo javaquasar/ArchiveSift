@@ -6,8 +6,11 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::error::ScraperError;
-use crate::models::{ListingPage, PageKind, ScrapedItem, ScraperCapabilities};
+use crate::models::{
+    ExtensionFilterScope, ListingPage, PageKind, ScrapedItem, ScraperCapabilities,
+};
 use crate::AppResult;
+use archive_sift_scraper_api::search_filters::{SearchField, SearchFilterSchema};
 
 pub use demo::DemoSiteScraper;
 
@@ -18,6 +21,10 @@ pub use demo::DemoSiteScraper;
 /// scraper whose [`supports_url`](ContentScraper::supports_url) returns `true`.
 pub trait ContentScraper: Send + Sync {
     fn extension_id(&self) -> Option<&str> {
+        None
+    }
+
+    fn search_filter_schema(&self) -> Option<&SearchFilterSchema> {
         None
     }
 
@@ -194,6 +201,43 @@ impl ScraperRegistry {
             .iter()
             .map(|scraper| scraper.as_ref())
             .filter(|scraper| scraper.extension_id().is_some())
+    }
+
+    pub(crate) fn search_filter_fields(&self, scope: &ExtensionFilterScope) -> Vec<SearchField> {
+        let profile = match scope {
+            ExtensionFilterScope::Site(site) => {
+                return self
+                    .scrapers
+                    .iter()
+                    .find(|scraper| scraper.site_key() == site)
+                    .and_then(|scraper| scraper.search_filter_schema())
+                    .map(|schema| schema.fields.clone())
+                    .unwrap_or_default();
+            }
+            ExtensionFilterScope::Profile(profile) => profile,
+        };
+        let schemas = self
+            .extensions()
+            .filter_map(|scraper| scraper.search_filter_schema())
+            .filter(|schema| schema.profile.as_ref() == Some(profile));
+        let mut fields: Vec<SearchField> = Vec::new();
+        let mut conflicts = std::collections::HashSet::new();
+        for field in schemas.flat_map(|schema| &schema.fields) {
+            if let Some(existing) = fields.iter().find(|item| item.attribute == field.attribute) {
+                if existing.kind != field.kind || existing.unit != field.unit {
+                    conflicts.insert(field.attribute.clone());
+                }
+            } else {
+                fields.push(field.clone());
+            }
+        }
+        fields.retain(|field| !conflicts.contains(&field.attribute));
+        fields
+    }
+
+    pub(crate) fn search_filter_profiles(&self) -> impl Iterator<Item = &str> {
+        self.extensions()
+            .filter_map(|scraper| scraper.search_filter_schema()?.profile.as_deref())
     }
 
     /// Returns `true` if any registered scraper supports `url`.

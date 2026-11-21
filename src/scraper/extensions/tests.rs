@@ -122,7 +122,67 @@ pub(super) fn manifest() -> PluginManifest {
         network_origins: vec!["https://example.test".into()],
         allow_http: false,
         limits: Limits::default(),
+        search_filters: None,
     }
+}
+
+#[test]
+fn loaded_extensions_supply_source_and_group_search_filters() {
+    use crate::models::ExtensionFilterScope;
+
+    let root = tempfile::tempdir().unwrap();
+    for (site, unit, enabled) in [
+        ("first", "g", true),
+        ("second", "oz", true),
+        ("disabled", "g", false),
+    ] {
+        let mut manifest = manifest();
+        manifest.id = format!("{site}.parser");
+        manifest.source_key = site.into();
+        manifest.enabled = enabled;
+        manifest.routes[0].host = format!("{site}.example.test");
+        manifest.search_filters = Some(
+            serde_json::from_value(serde_json::json!({
+                "profile": "examples",
+                "fields": [
+                    {"attribute": "material", "label": "Material", "type": "choice"},
+                    {"attribute": "mass", "label": "Mass", "type": "number_range", "unit": unit},
+                    {"attribute": site, "label": site, "type": "choice"}
+                ]
+            }))
+            .unwrap(),
+        );
+        let directory = root.path().join(&manifest.id);
+        std::fs::create_dir(&directory).unwrap();
+        let bytes = b"fixture, loaded without invoking the process";
+        std::fs::write(directory.join(&manifest.entry), bytes).unwrap();
+        manifest.sha256 = format!("{:x}", Sha256::digest(bytes));
+        std::fs::write(
+            directory.join("plugin.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+    let registry = ScraperRegistry::with_extensions_from(root.path());
+    let source = registry.search_filter_fields(&ExtensionFilterScope::Site("first".into()));
+    assert_eq!(
+        source
+            .iter()
+            .map(|field| field.attribute.as_str())
+            .collect::<Vec<_>>(),
+        ["material", "mass", "first"]
+    );
+    let group = registry.search_filter_fields(&ExtensionFilterScope::Profile("examples".into()));
+    assert_eq!(
+        group
+            .iter()
+            .map(|field| field.attribute.as_str())
+            .collect::<Vec<_>>(),
+        ["material", "first", "second"]
+    );
+    assert!(registry
+        .search_filter_fields(&ExtensionFilterScope::Site("disabled".into()))
+        .is_empty());
 }
 
 #[test]

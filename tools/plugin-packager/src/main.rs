@@ -4,6 +4,10 @@ use sha2::{Digest, Sha256};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == ["manifest-capabilities"] {
+        println!("{}", serde_json::json!({"search_filters": 1}));
+        return Ok(());
+    }
     if args
         .first()
         .is_some_and(|a| matches!(a.as_str(), "bundle" | "keygen" | "verify"))
@@ -51,7 +55,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {"host": origin.host_str().unwrap(), "path_prefix": "/channels/", "kind": "listing"},
                 {"host": origin.host_str().unwrap(), "path_prefix": "/models/", "kind": "listing"}
             ],
-            "network_origins": [origin.origin().ascii_serialization()], "allow_http": origin.scheme() == "http"
+            "network_origins": [origin.origin().ascii_serialization()], "allow_http": origin.scheme() == "http",
+            "search_filters": {"fields": [
+                {"attribute": "studio_code", "label": "Studio code", "type": "choice"}
+            ]}
         })
     };
     let schema = if args.len() == 5 {
@@ -190,9 +197,15 @@ fn manifest_from_template(
         "network_origins",
         "allow_http",
         "limits",
+        "search_filters",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err("unknown manifest template field".into());
+    }
+    if let Some(filters) = object.get("search_filters") {
+        let schema: archive_sift_scraper_api::search_filters::SearchFilterSchema =
+            serde_json::from_value(filters.clone())?;
+        schema.validate()?;
     }
     for field in ["id", "version", "display_name", "source_key"] {
         if object
@@ -254,6 +267,35 @@ mod tests {
         );
         assert_eq!(result["enabled"], false);
         assert_eq!(result["trusted"], false);
+    }
+
+    #[test]
+    fn packages_search_filters_and_rejects_ambiguous_or_executable_definitions() {
+        let mut value = template();
+        value["search_filters"] = serde_json::json!({
+            "profile": "examples",
+            "fields": [
+                {"attribute": "material", "label": "Material", "type": "choice"},
+                {"attribute": "mass", "label": "Mass", "type": "number_range", "unit": "g"}
+            ]
+        });
+        let package = |value: &serde_json::Value| {
+            manifest_from_template(
+                &serde_json::to_vec(value).unwrap(),
+                "wasm",
+                "adapter.wasm",
+                b"module",
+            )
+        };
+        assert_eq!(
+            package(&value).unwrap()["search_filters"],
+            value["search_filters"]
+        );
+        let mut duplicate = value.clone();
+        duplicate["search_filters"]["fields"][1]["attribute"] = "material".into();
+        assert!(package(&duplicate).is_err());
+        value["search_filters"]["fields"][0]["sql"] = "SELECT 1".into();
+        assert!(package(&value).is_err());
     }
     #[test]
     fn rejects_incomplete_unknown_and_oversized_templates() {

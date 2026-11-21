@@ -422,6 +422,12 @@ fn resolve_reference_url(base: &str, value: &str) -> AppResult<String> {
 }
 
 impl ContentScraper for ExtensionScraper {
+    fn search_filter_schema(
+        &self,
+    ) -> Option<&archive_sift_scraper_api::search_filters::SearchFilterSchema> {
+        self.manifest.search_filters.as_ref()
+    }
+
     fn extension_id(&self) -> Option<&str> {
         Some(&self.manifest.id)
     }

@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::Database;
+use crate::knife::search::BladeSpecifications;
 use crate::knife::{identity, image_extension, KnifeProfile};
-use crate::models::ScrapedItem;
+use crate::models::{KnifeFilters, ScrapedItem};
 use crate::AppResult;
 
 mod archive;
@@ -207,7 +208,79 @@ pub(super) fn append_manufacturer_filter(
     ));
 }
 
+pub(super) fn matching_pages(
+    connection: &Connection,
+    filters: &KnifeFilters,
+) -> AppResult<Vec<i64>> {
+    let steel = identity(&filters.steel);
+    let mut statement = connection.prepare_cached(
+        "SELECT ks.page_id, sp.title, a.kind, a.value
+         FROM knife_sources ks JOIN source_pages sp ON sp.id = ks.page_id
+         JOIN page_attributes pa ON pa.page_id = ks.page_id
+         JOIN attributes a ON a.id = pa.attribute_id
+         WHERE a.kind IN ('catalog_profile', 'category', 'knife_type', 'steel', 'blade_length_mm',
+                          'blade_thickness_mm', 'blade_length_inches', 'blade_thickness_inches',
+                          'knife.blade_length', 'knife.blade_thickness', 'technical_details')
+         ORDER BY ks.page_id, a.id",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut matched = Vec::new();
+    let mut page: Option<(i64, String, BladeSpecifications, bool)> = None;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        if page.as_ref().is_none_or(|(current, ..)| *current != id) {
+            if let Some((id, title, specs, true)) = page.take() {
+                if specs.matches(&title, filters) {
+                    matched.push(id);
+                }
+            }
+            page = Some((
+                id,
+                row.get(1)?,
+                BladeSpecifications::default(),
+                steel.is_empty(),
+            ));
+        }
+        let (_, _, specs, matches_steel) = page.as_mut().unwrap();
+        let kind: String = row.get(2)?;
+        let value: String = row.get(3)?;
+        if kind == "steel" {
+            *matches_steel |= identity(&value) == steel;
+        } else {
+            specs.record(&kind, &value);
+        }
+    }
+    if let Some((id, title, specs, true)) = page {
+        if specs.matches(&title, filters) {
+            matched.push(id);
+        }
+    }
+    Ok(matched)
+}
+
+#[derive(Default)]
+pub(crate) struct KnifeFilterOptions {
+    pub(crate) brands: Vec<String>,
+    pub(crate) steels: Vec<String>,
+}
+
 impl Database {
+    pub(crate) fn knife_filter_options(&self) -> AppResult<KnifeFilterOptions> {
+        let brands = self.suggest_knife_manufacturers("", i64::MAX as usize)?;
+        let connection = self.connect()?;
+        let mut statement = connection.prepare_cached(
+            "SELECT MIN(a.value)
+             FROM knife_sources ks JOIN page_attributes pa ON pa.page_id = ks.page_id
+             JOIN attributes a ON a.id = pa.attribute_id
+             WHERE a.kind = 'steel' AND trim(a.value) <> ''
+             GROUP BY a.normalized_value ORDER BY a.normalized_value",
+        )?;
+        let steels = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(KnifeFilterOptions { brands, steels })
+    }
+
     pub(crate) fn suggest_knife_manufacturers(
         &self,
         prefix: &str,

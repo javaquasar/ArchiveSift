@@ -248,6 +248,7 @@ fn make_package(
         network_origins: vec![origin.into()],
         allow_http: true,
         limits,
+        search_filters: None,
     };
     write_manifest(root.path(), &manifest);
     (root, manifest)

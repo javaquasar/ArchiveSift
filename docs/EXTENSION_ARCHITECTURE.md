@@ -584,3 +584,52 @@ Packages can declare `settings.schema.json` for full-document completion, valida
 and per-operation options. The opt-in state envelope preserves WIT 1.0 and both
 runtime types. See [Configuration editor](CONFIGURATION_EDITOR.md) for the schema
 contract, credential separation, UML and tests.
+
+## Declarative search filters
+
+The optional `search_filters` object in `plugin.json` defines controls for
+**Search → Images → Filters**. Both WASM and process extensions use the same
+manifest contract. The host reads declarations from the active package.
+
+```json
+{
+  "search_filters": {
+    "profile": "example-catalog",
+    "fields": [
+      {"attribute": "material", "label": "Material", "type": "choice"},
+      {"attribute": "width_mm", "label": "Width", "type": "number_range", "unit": "mm"}
+    ]
+  }
+}
+```
+
+- `attribute` is the kind of a saved page metadata attribute. Keep its meaning
+  stable across releases. The schema allows up to 32 unique attributes.
+- `choice` uses exact saved values and offers up to 500 distinct suggestions
+  from the selected source or catalog. Users can also enter an exact value.
+- `number_range` uses inclusive bounds. Store finite numbers as text in a common
+  unit, such as `12.5` for 12.5 millimeters. The optional unit is shown in the UI.
+  Values with missing or nonnumeric metadata are excluded by an active range.
+- `profile` optionally shares the controls with other sources in an existing
+  catalog group. Pages participate by emitting a matching `catalog_profile`
+  attribute. Group fields that share an attribute must agree on type and unit.
+  Conflicting fields are available in their individual source scope.
+
+Search operates on saved metadata. The host builds parameterized queries and
+validates field declarations and input ranges. It projects numeric page attributes into a shared
+range index. New and edited pages update the projection in the same
+transaction as their metadata. Existing pages are indexed in resumable
+background batches, with searches using the saved metadata until a field's
+projection is complete.
+
+Knife extensions can declare `knife.blade_length` and `knife.blade_thickness`
+as `number_range` fields with unit `mm`. These share the index used by the
+built-in Knives controls. The host accepts the corresponding
+`blade_length_mm` and `blade_thickness_mm` keys and converts
+`blade_length_inches` and `blade_thickness_inches` values to millimeters.
+Measurements in older `technical_details` attributes fill in missing values.
+
+Build tools can query `archive-sift-plugin-packager manifest-capabilities` before
+constructing a manifest. The response `{"search_filters":1}` identifies support
+for this declaration format. The packager validates the declaration before
+writing the package.

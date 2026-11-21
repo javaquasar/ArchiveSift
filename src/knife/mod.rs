@@ -4,6 +4,7 @@ use crate::models::ScrapedItem;
 
 pub(crate) mod archive;
 pub(crate) mod preview;
+pub(crate) mod search;
 
 pub(crate) const PROFILE: &str = "knife";
 pub(crate) const MAX_NAME: usize = 512;
