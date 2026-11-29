@@ -809,12 +809,6 @@ impl AppWindow {
 
         let previous_tab = self.active_tab;
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            if self.torrent_library.busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Library operation in progress…");
-                });
-            }
             ui.add_enabled_ui(
                 !self.storage_settings.applying && !self.torrent_library.busy,
                 |ui| {
@@ -824,10 +818,10 @@ impl AppWindow {
                         ui.selectable_value(&mut self.active_tab, Tab::SqlQuery, "SQL");
                         ui.selectable_value(&mut self.active_tab, Tab::Extensions, "Extensions");
                         ui.selectable_value(&mut self.active_tab, Tab::Settings, "Settings");
-                        self.render_queue_progress(ui);
                     });
                 },
             );
+            self.render_workspace_progress(ui);
         });
         self.render_status_bar(ctx);
         if self.active_tab == Tab::Settings && previous_tab != Tab::Settings {
@@ -1671,40 +1665,62 @@ impl AppWindow {
         }
     }
 
-    fn render_queue_progress(&self, ui: &mut egui::Ui) {
+    fn render_workspace_progress(&self, ui: &mut egui::Ui) {
         let progress = self.queue_progress.snapshot();
         let active = self.queue_snapshot.in_progress.len();
         let pending = self.queue_snapshot.pending_total;
         let total = progress.pages_processed + active + pending;
-        if total == 0 {
-            return;
-        }
 
-        ui.separator();
-        ui.add(
-            egui::ProgressBar::new(progress.pages_processed as f32 / total as f32)
-                .desired_width(144.0)
-                .text(format!("{}/{} pages", progress.pages_processed, total)),
-        )
-        .on_hover_text(format!(
-            "Pages processed this run · {active} active · {pending} pending"
-        ));
-        if self.queue_snapshot.paused && active + pending > 0 {
-            ui.weak("Queue paused");
-        }
-        if progress.images_total > 0 {
-            ui.weak(format!(
-                "{}/{} images",
-                progress.images_processed, progress.images_total
-            ))
-            .on_hover_text("Images checked this run, including existing files and failed attempts");
-        }
-        if progress.pages_failed > 0 {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!("{} failed this run", progress.pages_failed),
-            );
-        }
+        ui.horizontal(|ui| {
+            // Reserve the same space when idle and keep status text on one line.
+            ui.set_min_height(ui.spacing().interact_size.y);
+            if self.torrent_library.busy {
+                let message = "Library operation in progress…";
+                ui.spinner().on_hover_text(message);
+                ui.scope(|ui| {
+                    if total > 0 {
+                        ui.set_max_width(ui.available_width() * 0.5);
+                    }
+                    ui.add(egui::Label::new(message).truncate().selectable(false))
+                        .on_hover_text(message);
+                });
+            }
+            if total == 0 {
+                return;
+            }
+
+            let page_count = format!("{}/{} pages", progress.pages_processed, total);
+            let details = [
+                (self.queue_snapshot.paused && active + pending > 0)
+                    .then(|| egui::RichText::new("Queue paused").weak()),
+                (progress.images_total > 0).then(|| {
+                    egui::RichText::new(format!(
+                        "{}/{} images",
+                        progress.images_processed, progress.images_total
+                    ))
+                    .weak()
+                }),
+                (progress.pages_failed > 0).then(|| {
+                    egui::RichText::new(format!("{} failed this run", progress.pages_failed))
+                        .color(ui.visuals().warn_fg_color)
+                }),
+            ];
+            let mut summary = format!("{page_count} · {active} active · {pending} pending");
+            for detail in details.iter().flatten() {
+                summary.push('\n');
+                summary.push_str(detail.text());
+            }
+            ui.add(
+                egui::ProgressBar::new(progress.pages_processed as f32 / total as f32)
+                    .desired_width(ui.available_width().min(144.0))
+                    .text(page_count),
+            )
+            .on_hover_text(&summary);
+            for detail in details.into_iter().flatten() {
+                ui.add(egui::Label::new(detail).truncate().selectable(false))
+                    .on_hover_text(&summary);
+            }
+        });
     }
 
     fn render_status_bar(&mut self, ctx: &egui::Context) {
@@ -5038,6 +5054,71 @@ mod tests {
             UiLog::default(),
             Arc::new(RwLock::new(LivePresets::default())),
         )
+    }
+
+    #[test]
+    fn workspace_progress_changes_keep_the_tabs_and_scrape_controls_in_place() {
+        use crate::ui::ConsoleUi;
+
+        const LIBRARY_OPERATION: &str = "Library operation in progress…";
+        let position = |output: &egui::FullOutput, label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {label:?}"))
+        };
+        let controls = |output: &egui::FullOutput| {
+            ["Scrape", "Settings", "Add to queue", "Destination"]
+                .map(|label| position(output, label))
+        };
+
+        for zoom in [100, 150] {
+            let mut window = test_window();
+            window.config.appearance.zoom_percent = zoom;
+            let size = egui::vec2(800.0, 600.0) * (100.0 / f32::from(zoom));
+            let ctx = egui::Context::default();
+            let render = |window: &mut AppWindow| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| window.render(ctx),
+                )
+            };
+            let _ = render(&mut window);
+            // egui applies the zoom on the following frame, using the previous screen rect.
+            let _ = render(&mut window);
+            let idle = controls(&render(&mut window));
+
+            window.torrent_library.busy = true;
+            let output = render(&mut window);
+            position(&output, LIBRARY_OPERATION);
+            assert_eq!(controls(&output), idle);
+
+            let progress = window.queue_progress.clone();
+            progress.finish_page(true);
+            let reporter = ConsoleUi::with_queue_progress(UiLog::default(), progress);
+            reporter.begin_image_batch(10_000);
+            let output = render(&mut window);
+            position(&output, LIBRARY_OPERATION);
+            position(&output, "1/1 pages");
+            assert_eq!(controls(&output), idle);
+
+            window.torrent_library.busy = false;
+            let output = render(&mut window);
+            for label in ["1/1 pages", "0/10000 images", "1 failed this run"] {
+                position(&output, label);
+            }
+            assert_eq!(controls(&output), idle);
+
+            window.queue_progress = QueueProgress::default();
+            assert_eq!(controls(&render(&mut window)), idle);
+        }
     }
 
     #[test]
