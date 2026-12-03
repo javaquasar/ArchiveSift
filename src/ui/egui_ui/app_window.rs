@@ -1724,29 +1724,35 @@ impl AppWindow {
     }
 
     fn render_status_bar(&mut self, ctx: &egui::Context) {
+        let snapshot = &self.queue_snapshot;
+        let counts = format!(
+            "{} active · {} pending · {} failed",
+            snapshot.in_progress.len(),
+            snapshot.pending_total,
+            snapshot.failed_total,
+        );
+        let status = if snapshot.paused {
+            "Paused"
+        } else if !snapshot.in_progress.is_empty() {
+            "Running"
+        } else {
+            "Idle"
+        };
+        let details = format!("{counts} · {status}");
+        let has_failures = snapshot.failed_total > 0;
         egui::TopBottomPanel::bottom("workspace_status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .selectable_label(self.operations_open, "Operations")
+                    .on_hover_text(&details)
                     .clicked()
                 {
                     self.operations_open = !self.operations_open;
                 }
-                let snapshot = &self.queue_snapshot;
-                ui.label(format!(
-                    "{} active · {} pending · {} failed",
-                    snapshot.in_progress.len(),
-                    snapshot.pending_total,
-                    snapshot.failed_total,
-                ));
-                ui.weak(if snapshot.paused {
-                    "Paused"
-                } else if !snapshot.in_progress.is_empty() {
-                    "Running"
-                } else {
-                    "Idle"
-                });
-                if snapshot.failed_total > 0 && ui.button("Failed downloads").clicked() {
+                if ui
+                    .add_enabled(has_failures, egui::Button::new("Failed downloads"))
+                    .clicked()
+                {
                     self.operations_open = true;
                     self.operation_tab = OperationTab::Failures;
                 }
@@ -1758,6 +1764,24 @@ impl AppWindow {
                         self.active_tab = Tab::Settings;
                         self.settings_page = SettingsPage::AgentAccess;
                     }
+                }
+                // Fit changing queue text into the space left by the controls.
+                let width = ui.available_size_before_wrap().x;
+                if width > 0.0 {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(&counts).truncate().selectable(false))
+                                .on_hover_text(&details);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(status).weak())
+                                    .truncate()
+                                    .selectable(false),
+                            )
+                            .on_hover_text(&details);
+                        },
+                    );
                 }
             });
         });
@@ -5118,6 +5142,76 @@ mod tests {
 
             window.queue_progress = QueueProgress::default();
             assert_eq!(controls(&render(&mut window)), idle);
+        }
+    }
+
+    #[test]
+    fn queue_progress_keeps_the_workspace_bounds_on_every_tab() {
+        use crate::models::QueueSnapshot;
+        use crate::ui::ConsoleUi;
+
+        let mut window = test_window();
+        window.config.appearance.zoom_percent = 150;
+        let ctx = egui::Context::default();
+        let render = |window: &mut AppWindow| {
+            let mut workspace = egui::Rect::NOTHING;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 420.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    window.render(ctx);
+                    workspace = ctx.available_rect();
+                },
+            );
+            workspace
+        };
+        let _ = render(&mut window);
+        let _ = render(&mut window);
+
+        for tab in [
+            Tab::Scrape,
+            Tab::Search,
+            Tab::SqlQuery,
+            Tab::Extensions,
+            Tab::Settings,
+        ] {
+            window.active_tab = tab;
+            let idle = render(&mut window);
+
+            window.queue_snapshot = Arc::new(QueueSnapshot {
+                in_progress: vec![("https://example.test/page".into(), "fixture".into())],
+                pending_total: 4_999,
+                failed_total: 999,
+                ..Default::default()
+            });
+            let progress = window.queue_progress.clone();
+            let reporter = ConsoleUi::with_queue_progress(UiLog::default(), progress.clone());
+            reporter.begin_image_batch(10_000);
+            assert_eq!(render(&mut window), idle, "{tab:?} during download");
+
+            window.torrent_library.busy = true;
+            progress.finish_page(true);
+            assert_eq!(
+                render(&mut window),
+                idle,
+                "{tab:?} during library operation"
+            );
+
+            window.torrent_library.busy = false;
+            window.queue_snapshot = Arc::new(QueueSnapshot {
+                failed_total: 1_000,
+                ..Default::default()
+            });
+            assert_eq!(render(&mut window), idle, "{tab:?} after completion");
+
+            window.queue_snapshot = Arc::default();
+            window.queue_progress = QueueProgress::default();
+            assert_eq!(render(&mut window), idle, "{tab:?} back at idle");
         }
     }
 
