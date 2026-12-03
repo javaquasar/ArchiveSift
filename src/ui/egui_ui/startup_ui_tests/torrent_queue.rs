@@ -240,7 +240,7 @@ fn assert_retry(app: &DesktopApp, url: &str, kind: QueueFailureKind, message: &s
         app.queue_service.take_next_job(),
         Some((url.into(), QueueJob::Torrent))
     );
-    app.queue_service.mark_finished(url);
+    app.queue_service.mark_finished(url).unwrap();
 }
 
 #[test]
@@ -305,7 +305,8 @@ fn torrent_batch_downloads_only_the_requested_missing_files_across_search_pages(
     db.save_page_attachment(first, "old", "deleted.torrent", "deleted.torrent")
         .unwrap();
     app.queue_service
-        .mark_failed(&first_url, "Previous failure");
+        .mark_failed(&first_url, "Previous failure")
+        .unwrap();
     let pending_url = format!("{}?batch=pending", server.page_url);
     let pending = add_card(pending_url.clone(), CARD_TITLE);
     assert!(app

@@ -1709,7 +1709,9 @@ mod tests {
             QueueFailureKind::RateLimit
         );
         let queue = open_queue();
-        queue.mark_failed_with_kind(&url, &error.to_string(), QueueFailureKind::RateLimit);
+        queue
+            .mark_failed_with_kind(&url, &error.to_string(), QueueFailureKind::RateLimit)
+            .unwrap();
         drop(queue);
         let mut card = database
             .search_torrents(&Default::default())
@@ -1752,7 +1754,7 @@ mod tests {
             .run_for_url(&config, &job)
             .await
             .unwrap();
-        queue.mark_finished(&job);
+        queue.mark_finished(&job).unwrap();
         assert_eq!(queue.snapshot_light().failed_total, 0);
         card = database.torrent_card(card.page_id).unwrap();
         let saved = card

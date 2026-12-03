@@ -136,6 +136,8 @@ pub(crate) fn download_failure_kind(
 
 struct QueueStore {
     connection: Mutex<Connection>,
+    owner_path: PathBuf,
+    owner: Mutex<Option<fs::File>>,
 }
 
 pub struct UrlQueueService {
@@ -147,6 +149,10 @@ pub struct UrlQueueService {
 
 impl UrlQueueService {
     pub fn new() -> Self {
+        Self::try_new().expect("failed to open the download queue")
+    }
+
+    pub(crate) fn try_new() -> AppResult<Self> {
         #[cfg(test)]
         {
             let path = std::env::temp_dir().join(format!(
@@ -156,13 +162,17 @@ impl UrlQueueService {
                     .unwrap_or_default()
                     .as_nanos()
             ));
-            return Self::with_registry_and_queue_path(ScraperRegistry::with_all_scrapers(), path);
+            Self::open(ScraperRegistry::with_all_scrapers(), path)
         }
         #[cfg(not(test))]
         {
-            let mut service = Self::with_registry(ScraperRegistry::with_all_scrapers());
+            let mut service = Self::open(
+                ScraperRegistry::with_all_scrapers(),
+                pending_queue_db_path().into(),
+            )?;
+            service.migrate_legacy_json(pending_queue_path());
             service.live_registry = Some(crate::scraper::global_registry().clone());
-            service
+            Ok(service)
         }
     }
 
@@ -176,22 +186,21 @@ impl UrlQueueService {
         registry: ScraperRegistry,
         queue_path: impl Into<PathBuf>,
     ) -> Self {
-        let queue_path = queue_path.into();
+        Self::open(registry, queue_path.into()).expect("failed to open the download queue")
+    }
+
+    fn open(registry: ScraperRegistry, queue_path: PathBuf) -> AppResult<Self> {
         if let Some(parent) = queue_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
-        let mut connection = Connection::open(&queue_path).unwrap_or_else(|error| {
-            panic!(
-                "failed to open queue database {}: {error}",
-                queue_path.display()
-            )
-        });
-        connection
-            .execute_batch(
-                r#"
+        let mut connection = Connection::open(&queue_path)?;
+        connection.execute_batch(
+            r#"
+                PRAGMA busy_timeout = 5000;
                 PRAGMA journal_mode = WAL;
                 PRAGMA synchronous = NORMAL;
-                PRAGMA busy_timeout = 5000;
                 CREATE TABLE IF NOT EXISTS queue_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     url TEXT NOT NULL UNIQUE,
@@ -207,23 +216,18 @@ impl UrlQueueService {
                 );
                 CREATE INDEX IF NOT EXISTS idx_queue_items_state_id
                     ON queue_items(state, id);
-                UPDATE queue_items
-                SET state = 'pending', updated_at = CURRENT_TIMESTAMP
-                WHERE state = 'in_progress';
                 "#,
-            )
-            .unwrap_or_else(|error| panic!("failed to initialize queue database: {error}"));
-        let upgrade = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .expect("failed to lock queue schema");
-        let columns = upgrade
-            .prepare("PRAGMA table_info(queue_items)")
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| row.get::<_, String>(1))?
-                    .collect::<rusqlite::Result<HashSet<_>>>()
-            })
-            .expect("failed to read queue schema");
+        )?;
+        let upgrade =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let columns =
+            upgrade
+                .prepare("PRAGMA table_info(queue_items)")
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([], |row| row.get::<_, String>(1))?
+                        .collect::<rusqlite::Result<HashSet<_>>>()
+                })?;
         for (column, migration) in [
             (
                 "failure_kind",
@@ -239,15 +243,12 @@ impl UrlQueueService {
             ),
         ] {
             if !columns.contains(column) {
-                upgrade
-                    .execute(migration, [])
-                    .expect("failed to upgrade queue schema");
+                upgrade.execute(migration, [])?;
             }
         }
         if !columns.contains("failure_kind") {
-            upgrade
-                .execute_batch(
-                    "UPDATE queue_items SET failure_kind = CASE
+            upgrade.execute_batch(
+                "UPDATE queue_items SET failure_kind = CASE
                     WHEN lower(last_error) LIKE '%storage unavailable%'
                       OR lower(last_error) LIKE '%failed to create download directory%'
                       OR lower(last_error) LIKE '%failed to write file%' THEN 'storage'
@@ -258,29 +259,72 @@ impl UrlQueueService {
                       OR lower(last_error) LIKE '%http 403%' THEN 'authorization'
                     ELSE 'download'
                  END WHERE state = 'failed';",
-                )
-                .expect("failed to classify saved queue failures");
+            )?;
         }
-        upgrade
-            .execute_batch(
-                "UPDATE queue_items SET failure_kind = CASE
+        upgrade.execute_batch(
+            "UPDATE queue_items SET failure_kind = CASE
                     WHEN lower(last_error) LIKE '%http 429%'
                       OR lower(last_error) LIKE '%429 too many requests%' THEN 'rate_limit'
                     WHEN lower(last_error) LIKE '%attachment download%'
                       OR lower(last_error) LIKE '%not a valid torrent file%' THEN 'attachment'
                     ELSE failure_kind
                  END WHERE state = 'failed' AND coalesce(failure_kind, 'download') = 'download';",
-            )
-            .expect("failed to classify saved attachment failures");
-        upgrade.commit().expect("failed to commit queue schema");
-        Self {
+        )?;
+        upgrade.commit()?;
+        let mut owner_path = queue_path.canonicalize()?.into_os_string();
+        owner_path.push(".owner.lock");
+        let service = Self {
             registry,
             live_registry: None,
             store: Arc::new(QueueStore {
                 connection: Mutex::new(connection),
+                owner_path: owner_path.into(),
+                owner: Mutex::new(None),
             }),
             paused: Arc::new(AtomicBool::new(false)),
+        };
+        service.try_own_queue()?;
+        Ok(service)
+    }
+
+    fn try_own_queue(&self) -> AppResult<bool> {
+        let mut owner = self.store.owner.lock().unwrap();
+        if owner.is_some() {
+            return Ok(true);
         }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.store.owner_path)?;
+        match file.try_lock() {
+            Ok(()) => {
+                self.recover_claimed_jobs()?;
+                *owner = Some(file);
+                Ok(true)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    /// Called only between processors; a failed write may have left claimed jobs.
+    pub(crate) fn prepare_processor(&self) -> AppResult<()> {
+        if !self.try_own_queue()? {
+            return Err("The download queue is owned by another ArchiveSift instance.".into());
+        }
+        self.recover_claimed_jobs()?;
+        Ok(())
+    }
+
+    fn recover_claimed_jobs(&self) -> rusqlite::Result<()> {
+        self.store.connection.lock().unwrap().execute(
+            "UPDATE queue_items SET state = 'pending', updated_at = CURRENT_TIMESTAMP
+             WHERE state = 'in_progress'",
+            [],
+        )?;
+        Ok(())
     }
 
     pub fn with_provider_and_queue_path(
@@ -349,7 +393,7 @@ impl UrlQueueService {
         self.snapshot_range(0..0)
     }
 
-    fn snapshot_from_store(
+    pub(crate) fn snapshot_from_store(
         &self,
         requested: Range<usize>,
         failures: Option<(Option<QueueFailureKind>, usize)>,
@@ -513,18 +557,6 @@ impl UrlQueueService {
         self.enqueue_urls_internal(database, urls, true, false)
     }
 
-    pub(crate) fn enqueue_urls_summary<I>(
-        &self,
-        database: &Database,
-        urls: I,
-        retain_processed_decisions: bool,
-    ) -> AppResult<UrlQueueReport>
-    where
-        I: IntoIterator<Item = String>,
-    {
-        self.enqueue_urls_internal(database, urls, false, retain_processed_decisions)
-    }
-
     fn enqueue_urls_internal<I>(
         &self,
         database: &Database,
@@ -541,90 +573,151 @@ impl UrlQueueService {
         let registry = self.registry();
         let mut input = urls.into_iter();
         loop {
-            let prepared = input
-                .by_ref()
-                .take(URL_ENQUEUE_BATCH_SIZE)
-                .map(|raw_input| {
-                    let normalized_url = normalize_supported_url(&registry, &raw_input);
-                    (raw_input, normalized_url)
-                })
-                .collect::<Vec<_>>();
+            let prepared =
+                Self::prepare_urls(&registry, input.by_ref().take(URL_ENQUEUE_BATCH_SIZE));
             if prepared.is_empty() {
                 break;
             }
-
-            report.loaded += prepared.len();
-            let normalized_urls = prepared
-                .iter()
-                .filter_map(|(_, normalized)| normalized.as_ref())
-                .cloned()
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            let processed_urls = database.processed_urls(&normalized_urls)?;
-
+            let processed = Self::processed_urls(database, &prepared)?;
             let mut connection = self.store.connection.lock().unwrap();
             let transaction = connection.transaction()?;
-            for (raw_input, normalized_url) in prepared {
-                let Some(normalized_url) = normalized_url else {
-                    let outcome = if raw_input.trim().is_empty() {
-                        UrlQueueOutcome::Empty
-                    } else {
-                        UrlQueueOutcome::Invalid
-                    };
-                    report.empty_or_invalid += 1;
-                    if include_decisions {
-                        report.decisions.push(UrlQueueDecision {
-                            raw_input,
-                            normalized_url: None,
-                            outcome,
-                        });
-                    }
-                    continue;
+            Self::record_urls(
+                &transaction,
+                prepared,
+                &processed,
+                &mut report,
+                include_decisions,
+                retain_processed_decisions,
+            )?;
+            transaction.commit()?;
+        }
+        Ok(report)
+    }
+
+    pub(crate) fn finish_listing(
+        &self,
+        database: &Database,
+        parent: &str,
+        urls: Vec<String>,
+    ) -> AppResult<UrlQueueReport> {
+        database.initialize()?;
+        let prepared = Self::prepare_urls(&self.registry(), urls);
+        let processed = Self::processed_urls(database, &prepared)?;
+        let mut connection = self.store.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        let mut report = UrlQueueReport::default();
+        Self::record_urls(
+            &transaction,
+            prepared,
+            &processed,
+            &mut report,
+            false,
+            false,
+        )?;
+        if transaction.execute(
+            "DELETE FROM queue_items WHERE url = ?1 AND state = 'in_progress'",
+            [parent],
+        )? != 1
+        {
+            return Err("The listing job is no longer active.".into());
+        }
+        transaction.commit()?;
+        Ok(report)
+    }
+
+    fn prepare_urls(
+        registry: &ScraperRegistry,
+        urls: impl IntoIterator<Item = String>,
+    ) -> Vec<(String, Option<String>)> {
+        urls.into_iter()
+            .map(|raw_input| {
+                let normalized_url = normalize_supported_url(registry, &raw_input);
+                (raw_input, normalized_url)
+            })
+            .collect()
+    }
+
+    fn processed_urls(
+        database: &Database,
+        prepared: &[(String, Option<String>)],
+    ) -> AppResult<HashSet<String>> {
+        let normalized_urls = prepared
+            .iter()
+            .filter_map(|(_, normalized)| normalized.as_ref())
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        database.processed_urls(&normalized_urls)
+    }
+
+    fn record_urls(
+        transaction: &rusqlite::Transaction<'_>,
+        prepared: Vec<(String, Option<String>)>,
+        processed_urls: &HashSet<String>,
+        report: &mut UrlQueueReport,
+        include_decisions: bool,
+        retain_processed_decisions: bool,
+    ) -> rusqlite::Result<()> {
+        report.loaded += prepared.len();
+        let mut insert = transaction.prepare_cached(
+            "INSERT INTO queue_items(url, connector, state) VALUES (?1, ?2, 'pending')
+             ON CONFLICT(url) DO NOTHING",
+        )?;
+        for (raw_input, normalized_url) in prepared {
+            let Some(normalized_url) = normalized_url else {
+                let outcome = if raw_input.trim().is_empty() {
+                    UrlQueueOutcome::Empty
+                } else {
+                    UrlQueueOutcome::Invalid
                 };
-
-                if processed_urls.contains(&normalized_url) {
-                    report.duplicate_or_processed += 1;
-                    if include_decisions || retain_processed_decisions {
-                        report.decisions.push(UrlQueueDecision {
-                            raw_input,
-                            normalized_url: Some(normalized_url),
-                            outcome: UrlQueueOutcome::AlreadyProcessed,
-                        });
-                    }
-                    continue;
+                report.empty_or_invalid += 1;
+                if include_decisions {
+                    report.decisions.push(UrlQueueDecision {
+                        raw_input,
+                        normalized_url: None,
+                        outcome,
+                    });
                 }
+                continue;
+            };
 
-                let connector = url_hostname(&normalized_url);
-                let inserted = transaction.execute(
-                    "INSERT OR IGNORE INTO queue_items(url, connector, state) VALUES (?1, ?2, 'pending')",
-                    params![normalized_url, connector],
-                )?;
-                if inserted == 0 {
-                    report.duplicate_or_processed += 1;
-                    if include_decisions {
-                        report.decisions.push(UrlQueueDecision {
-                            raw_input,
-                            normalized_url: Some(normalized_url),
-                            outcome: UrlQueueOutcome::DuplicateQueued,
-                        });
-                    }
-                    continue;
+            if processed_urls.contains(&normalized_url) {
+                report.duplicate_or_processed += 1;
+                if include_decisions || retain_processed_decisions {
+                    report.decisions.push(UrlQueueDecision {
+                        raw_input,
+                        normalized_url: Some(normalized_url),
+                        outcome: UrlQueueOutcome::AlreadyProcessed,
+                    });
                 }
+                continue;
+            }
 
-                report.queued_successfully += 1;
+            let connector = url_hostname(&normalized_url);
+            let inserted = insert.execute(params![normalized_url, connector])?;
+            if inserted == 0 {
+                report.duplicate_or_processed += 1;
                 if include_decisions {
                     report.decisions.push(UrlQueueDecision {
                         raw_input,
                         normalized_url: Some(normalized_url),
-                        outcome: UrlQueueOutcome::Queued,
+                        outcome: UrlQueueOutcome::DuplicateQueued,
                     });
                 }
+                continue;
             }
-            transaction.commit()?;
-        }
 
-        Ok(report)
+            report.queued_successfully += 1;
+            if include_decisions {
+                report.decisions.push(UrlQueueDecision {
+                    raw_input,
+                    normalized_url: Some(normalized_url),
+                    outcome: UrlQueueOutcome::Queued,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn enqueue_text(&self, database: &Database, contents: &str) -> AppResult<UrlQueueReport> {
@@ -703,16 +796,20 @@ impl UrlQueueService {
     }
 
     pub(crate) fn take_next_job(&self) -> Option<(String, QueueJob)> {
-        // Check paused BEFORE taking the lock
-        if self.is_paused() {
-            return None;
+        self.try_take_next_job().ok().flatten()
+    }
+
+    pub(crate) fn try_take_next_job(&self) -> AppResult<Option<(String, QueueJob)>> {
+        if self.is_paused() || !self.try_own_queue()? {
+            return Ok(None);
         }
-        self.claim_next_url().ok().flatten()
+        Ok(self.claim_next_url()?)
     }
 
     fn claim_next_url(&self) -> rusqlite::Result<Option<(String, QueueJob)>> {
         let mut connection = self.store.connection.lock().unwrap();
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let next = transaction
             .query_row(
                 "SELECT id, url, repair_images, torrent_only FROM queue_items WHERE state = 'pending' ORDER BY id LIMIT 1",
@@ -739,18 +836,24 @@ impl UrlQueueService {
         Ok(Some((url, job)))
     }
 
-    pub fn mark_finished(&self, url: &str) {
+    pub fn mark_finished(&self, url: &str) -> rusqlite::Result<()> {
         let connection = self.store.connection.lock().unwrap();
-        let _ = connection.execute("DELETE FROM queue_items WHERE url = ?1", params![url]);
+        connection.execute("DELETE FROM queue_items WHERE url = ?1", params![url])?;
+        Ok(())
     }
 
-    pub fn mark_failed(&self, url: &str, error: &str) {
-        self.mark_failed_with_kind(url, error, QueueFailureKind::Download);
+    pub fn mark_failed(&self, url: &str, error: &str) -> rusqlite::Result<()> {
+        self.mark_failed_with_kind(url, error, QueueFailureKind::Download)
     }
 
-    pub(crate) fn mark_failed_with_kind(&self, url: &str, error: &str, kind: QueueFailureKind) {
+    pub(crate) fn mark_failed_with_kind(
+        &self,
+        url: &str,
+        error: &str,
+        kind: QueueFailureKind,
+    ) -> rusqlite::Result<()> {
         let connection = self.store.connection.lock().unwrap();
-        let _ = connection.execute(
+        connection.execute(
             r#"
             INSERT INTO queue_items(url, connector, state, attempt_count, last_error, failure_kind)
             VALUES (?1, ?2, 'failed', 1, ?3, ?4)
@@ -761,7 +864,8 @@ impl UrlQueueService {
                 updated_at = CURRENT_TIMESTAMP
             "#,
             params![url, url_hostname(url), error, kind.key()],
-        );
+        )?;
+        Ok(())
     }
 
     pub(crate) fn retry_failure(&self, url: &str) -> rusqlite::Result<bool> {
@@ -886,14 +990,16 @@ impl UrlQueueService {
     }
 
     pub fn has_pending_work(&self) -> bool {
+        self.try_has_pending_work().unwrap_or(false)
+    }
+
+    pub(crate) fn try_has_pending_work(&self) -> rusqlite::Result<bool> {
         let connection = self.store.connection.lock().unwrap();
-        connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM queue_items WHERE state IN ('pending', 'in_progress'))",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(false)
+        connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_items WHERE state IN ('pending', 'in_progress'))",
+            [],
+            |row| row.get(0),
+        )
     }
 }
 
@@ -1365,7 +1471,7 @@ mod tests {
         });
 
         let report = service
-            .enqueue_urls_summary(&database, urls, false)
+            .enqueue_urls_internal(&database, urls, false, false)
             .expect("enqueue discovered URL summary");
 
         assert_eq!(report.loaded, URL_ENQUEUE_BATCH_SIZE + 17);
@@ -1452,6 +1558,81 @@ mod tests {
     }
 
     #[test]
+    fn listing_and_its_discovered_links_are_committed_together() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = UrlQueueService::with_registry_and_queue_path(
+            ScraperRegistry::with_public_scrapers(),
+            root.path().join("queue.sqlite3"),
+        );
+        let database = Database::new(root.path().join("library.sqlite3"));
+        let parent = "https://demo.example.test/demo-site/channels/studio-nova/lazy/";
+        let last = "https://demo.example.test/demo-site/galleries/injected-failure/";
+        let urls = || {
+            vec![
+                CONTENT_URL.into(),
+                last.into(),
+                parent.into(),
+                CONTENT_URL.into(),
+            ]
+        };
+        queue.enqueue_urls(&database, [parent.into()]).unwrap();
+        assert_eq!(queue.take_next_url().as_deref(), Some(parent));
+        queue
+            .store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_child BEFORE INSERT ON queue_items
+             WHEN NEW.url LIKE '%/injected-failure/'
+             BEGIN SELECT RAISE(FAIL, 'injected listing write error'); END;",
+            )
+            .unwrap();
+
+        assert!(queue.finish_listing(&database, parent, urls()).is_err());
+        let after_failure = queue.snapshot();
+        assert!(after_failure.pending.is_empty());
+        assert_eq!(after_failure.in_progress[0].0, parent);
+
+        queue
+            .store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_child")
+            .unwrap();
+        let report = queue.finish_listing(&database, parent, urls()).unwrap();
+        assert_eq!(report.queued_successfully, 2);
+        assert_eq!(report.duplicate_or_processed, 2);
+        assert_eq!(queue.snapshot().pending, [CONTENT_URL, last]);
+        assert!(queue.snapshot().in_progress.is_empty());
+    }
+
+    #[test]
+    fn second_queue_connection_cannot_recover_until_the_owner_closes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("queue.sqlite3");
+        let open = || {
+            UrlQueueService::open(ScraperRegistry::with_public_scrapers(), path.clone()).unwrap()
+        };
+        let owner = open();
+        let database = Database::new(root.path().join("library.sqlite3"));
+        owner.enqueue_urls(&database, [CONTENT_URL.into()]).unwrap();
+        assert_eq!(owner.take_next_url().as_deref(), Some(CONTENT_URL));
+
+        let observer = open();
+        assert_eq!(observer.snapshot().in_progress[0].0, CONTENT_URL);
+        assert!(observer.prepare_processor().is_err());
+        assert!(observer.try_take_next_job().unwrap().is_none());
+        assert_eq!(owner.snapshot().in_progress[0].0, CONTENT_URL);
+        drop(owner);
+
+        observer.prepare_processor().unwrap();
+        assert_eq!(observer.snapshot().pending, [CONTENT_URL]);
+        assert_eq!(observer.take_next_url().as_deref(), Some(CONTENT_URL));
+    }
+
+    #[test]
     fn sqlite_queue_recovers_claimed_work_after_restart() {
         let (db, db_path) = temp_db();
         let queue_path = temp_queue_file("drain");
@@ -1477,7 +1658,7 @@ mod tests {
         assert_eq!(restored.snapshot().pending, urls);
 
         while let Some(url) = restored.take_next_url() {
-            restored.mark_finished(&url);
+            restored.mark_finished(&url).unwrap();
         }
         assert!(!restored.has_pending_work());
 
@@ -1561,7 +1742,7 @@ mod tests {
             .expect("enqueue failed");
         let url = svc.take_next_url().expect("queued url should be available");
 
-        svc.mark_finished(&url);
+        svc.mark_finished(&url).unwrap();
 
         let snapshot = svc.snapshot();
         assert!(snapshot.pending.is_empty());
@@ -1579,7 +1760,7 @@ mod tests {
             .expect("enqueue failed");
         let url = svc.take_next_url().expect("queued url should be available");
 
-        svc.mark_failed(&url, "temporary network error");
+        svc.mark_failed(&url, "temporary network error").unwrap();
 
         let failed = svc.snapshot();
         assert_eq!(failed.failed_total, 1);
@@ -1610,7 +1791,9 @@ mod tests {
         };
 
         let queue = open();
-        queue.mark_failed_with_kind(CONTENT_URL, "HTTP 429", QueueFailureKind::RateLimit);
+        queue
+            .mark_failed_with_kind(CONTENT_URL, "HTTP 429", QueueFailureKind::RateLimit)
+            .unwrap();
         assert!(queue.enqueue_torrent_download(CONTENT_URL).unwrap());
         assert!(!queue.enqueue_torrent_download(CONTENT_URL).unwrap());
         queue.prune_processed(&database).unwrap();
@@ -1618,7 +1801,9 @@ mod tests {
             queue.take_next_job(),
             Some((CONTENT_URL.into(), QueueJob::Torrent))
         );
-        queue.mark_failed_with_kind(CONTENT_URL, "HTTP 429", QueueFailureKind::RateLimit);
+        queue
+            .mark_failed_with_kind(CONTENT_URL, "HTTP 429", QueueFailureKind::RateLimit)
+            .unwrap();
         drop(queue);
 
         let restored = open();
@@ -1627,7 +1812,9 @@ mod tests {
             restored.take_next_job(),
             Some((CONTENT_URL.into(), QueueJob::Torrent))
         );
-        restored.mark_failed_with_kind(CONTENT_URL, "HTTP 429", QueueFailureKind::RateLimit);
+        restored
+            .mark_failed_with_kind(CONTENT_URL, "HTTP 429", QueueFailureKind::RateLimit)
+            .unwrap();
         assert!(restored.enqueue_image_repair(CONTENT_URL).unwrap());
         assert_eq!(
             restored.take_next_job(),
@@ -1668,11 +1855,13 @@ mod tests {
             restored.take_next_job(),
             Some((CONTENT_URL.into(), QueueJob::Images))
         );
-        restored.mark_failed_with_kind(
-            CONTENT_URL,
-            "Library storage unavailable",
-            QueueFailureKind::Storage,
-        );
+        restored
+            .mark_failed_with_kind(
+                CONTENT_URL,
+                "Library storage unavailable",
+                QueueFailureKind::Storage,
+            )
+            .unwrap();
         assert!(restored.retry_failure(CONTENT_URL).unwrap());
         assert!(!restored.retry_failure(CONTENT_URL).unwrap());
         assert_eq!(
@@ -1703,7 +1892,9 @@ mod tests {
             &path,
         );
         for id in 0..QUEUE_FAILURE_PAGE_SIZE + 1 {
-            service.mark_failed(&format!("https://example.test/{id}"), "Network error");
+            service
+                .mark_failed(&format!("https://example.test/{id}"), "Network error")
+                .unwrap();
         }
         let auth = service.snapshot_for_ui(0..0, Some((Some(QueueFailureKind::Authorization), 0)));
         assert_eq!(auth.failed_total, QUEUE_FAILURE_PAGE_SIZE + 2);
@@ -1738,16 +1929,16 @@ mod tests {
         let removed = "https://example.test/discard";
         let kept = "https://example.test/keep";
         let service = open();
-        service.mark_failed(active, "HTTP 404");
+        service.mark_failed(active, "HTTP 404").unwrap();
         assert!(service.retry_failure(active).unwrap());
         assert_eq!(
             service.take_next_job(),
             Some((active.into(), QueueJob::Full))
         );
-        service.mark_failed(pending, "HTTP 429");
+        service.mark_failed(pending, "HTTP 429").unwrap();
         assert!(service.retry_failure(pending).unwrap());
-        service.mark_failed(removed, "HTTP 404");
-        service.mark_failed(kept, "HTTP 429");
+        service.mark_failed(removed, "HTTP 404").unwrap();
+        service.mark_failed(kept, "HTTP 429").unwrap();
         let selection = [active, removed, removed, pending].map(str::to_owned);
         assert_eq!(service.remove_failed_downloads(&selection).unwrap(), 1);
         assert_eq!(service.remove_failed_downloads(&selection).unwrap(), 0);
@@ -1780,9 +1971,11 @@ mod tests {
         let second = "https://demo.example.test/demo-site/galleries/second/";
         let third = "https://demo.example.test/demo-site/galleries/third/";
         let service = open();
-        service.mark_failed(other, "Network error");
+        service.mark_failed(other, "Network error").unwrap();
         for url in [oldest, second, third] {
-            service.mark_failed_with_kind(url, "HTTP 429", QueueFailureKind::RateLimit);
+            service
+                .mark_failed_with_kind(url, "HTTP 429", QueueFailureKind::RateLimit)
+                .unwrap();
         }
         service.pause();
         assert_eq!(
@@ -1801,12 +1994,14 @@ mod tests {
             restored.take_next_job(),
             Some((oldest.into(), QueueJob::Full))
         );
-        restored.mark_finished(oldest);
+        restored.mark_finished(oldest).unwrap();
         assert_eq!(
             restored.take_next_job(),
             Some((second.into(), QueueJob::Full))
         );
-        restored.mark_failed_with_kind(second, "HTTP 429", QueueFailureKind::RateLimit);
+        restored
+            .mark_failed_with_kind(second, "HTTP 429", QueueFailureKind::RateLimit)
+            .unwrap();
         assert!(restored.enqueue_image_repair(third).unwrap());
         assert_eq!(
             restored.take_next_job(),
@@ -1827,7 +2022,7 @@ mod tests {
         svc.enqueue_urls(&db, urls).expect("enqueue URLs");
 
         let failed_url = svc.take_next_url().expect("first queued URL");
-        svc.mark_failed(&failed_url, "test failure");
+        svc.mark_failed(&failed_url, "test failure").unwrap();
         let active_url = svc.take_next_url().expect("second queued URL");
 
         let snapshot = svc.snapshot();

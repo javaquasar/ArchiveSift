@@ -8,6 +8,52 @@ use crate::models::{
 };
 use rusqlite::functions::FunctionFlags;
 use std::io::Read;
+use std::time::{Duration, Instant};
+
+const SAVED_TORRENT: &str =
+    "length(f.filename)>8 AND lower(substr(f.filename,-8))='.torrent' AND trim(f.local_file_path)<>''";
+const TORRENT_PRESENCE_TTL: Duration = Duration::from_secs(15);
+const MAX_TORRENT_PRESENCE_ENTRIES: usize = 8_192;
+const TORRENT_CANDIDATE_BATCH: usize = 64;
+
+#[derive(Default)]
+pub(super) struct TorrentPresence {
+    entries: HashMap<PathBuf, HashMap<String, (Instant, bool)>>,
+    generation: u64,
+}
+
+impl TorrentPresence {
+    fn exists(cache: &Mutex<Self>, root: &Path, path: &str) -> bool {
+        let path = path.replace('\\', "/");
+        let generation = {
+            let cache = cache.lock().unwrap();
+            if let Some((checked, exists)) =
+                cache.entries.get(root).and_then(|files| files.get(&path))
+            {
+                if checked.elapsed() < TORRENT_PRESENCE_TTL {
+                    return *exists;
+                }
+            }
+            cache.generation
+        };
+        let exists = crate::fs::torrent::local_torrent_file_exists(root, &path);
+        let mut cache = cache.lock().unwrap();
+        if cache.generation == generation {
+            if cache.entries.len() >= 4 && !cache.entries.contains_key(root) {
+                cache.entries.clear();
+            }
+            let files = cache.entries.entry(root.to_owned()).or_default();
+            if files.len() == MAX_TORRENT_PRESENCE_ENTRIES && !files.contains_key(&path) {
+                files.retain(|_, (checked, _)| checked.elapsed() < TORRENT_PRESENCE_TTL);
+                if files.len() == MAX_TORRENT_PRESENCE_ENTRIES {
+                    files.clear();
+                }
+            }
+            files.insert(path, (Instant::now(), exists));
+        }
+        exists
+    }
+}
 
 fn fold(value: &str) -> String {
     value.trim().to_lowercase()
@@ -449,6 +495,74 @@ mod tests {
                 .collect(),
         };
         db.upsert_scraped_item(&page).unwrap().page_id
+    }
+
+    #[test]
+    fn missing_torrent_search_caches_checks_and_refreshes_when_an_attachment_is_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let database = Database::new(root.join("library.sqlite3"));
+        database.initialize().unwrap();
+        let page = searchable_page(&database, 1, &[]);
+        let path = "movie.torrent";
+        let url = "https://example.test/attachment";
+        let query = TorrentQuery {
+            missing_torrent: true,
+            ..Default::default()
+        };
+        let search = || {
+            database
+                .search_torrent_summaries_with_storage(&query, Some(root), None)
+                .unwrap()
+                .total
+        };
+        database
+            .save_page_attachment(page, url, path, path)
+            .unwrap();
+        assert_eq!(search(), 1);
+        fs::write(root.join(path), b"saved file").unwrap();
+        assert_eq!(search(), 1); // The earlier presence check is still fresh.
+        database
+            .save_page_attachment(page, url, path, path)
+            .unwrap();
+        assert_eq!(search(), 0);
+
+        fs::remove_file(root.join(path)).unwrap();
+        assert_eq!(search(), 0);
+        database
+            .runtime
+            .torrent_presence
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(root)
+            .unwrap()
+            .get_mut(path)
+            .unwrap()
+            .0 = Instant::now() - TORRENT_PRESENCE_TTL;
+        assert_eq!(search(), 1);
+    }
+
+    #[test]
+    fn missing_torrent_batch_can_skip_a_whole_page_and_stop_early() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let database = Database::new(root.join("library.sqlite3"));
+        database.initialize().unwrap();
+        for id in 1..=TORRENT_CANDIDATE_BATCH * 3 {
+            searchable_page(&database, id, &[]);
+        }
+        let mut batches = 0;
+        database
+            .visit_missing_torrent_batches(TorrentQuery::default(), root, |urls| {
+                assert_eq!(urls.len(), TORRENT_CANDIDATE_BATCH);
+                batches += 1;
+                let first = TORRENT_CANDIDATE_BATCH * (4 - batches);
+                assert_eq!(urls[0], format!("https://example.test/release/{first}"));
+                Ok(batches == 1)
+            })
+            .unwrap();
+        assert_eq!(batches, 2);
     }
 
     #[test]
@@ -943,21 +1057,74 @@ impl Database {
         })
     }
 
-    pub(crate) fn missing_torrent_urls(
+    pub(crate) fn visit_missing_torrent_batches(
         &self,
         mut query: TorrentQuery,
         root: &Path,
-    ) -> AppResult<Vec<String>> {
-        query.missing_torrent = true;
+        mut submit: impl FnMut(&[String]) -> AppResult<bool>,
+    ) -> AppResult<()> {
+        if !root.is_dir() {
+            return Err("Library storage unavailable.".into());
+        }
+        // Check the disk only for a bounded, ordered page of candidates at a time.
+        query.missing_torrent = false;
         self.with_torrent_search(&query, Some(root), None, |connection, sql, values| {
-            let mut statement = connection.prepare(&format!(
-                "SELECT sp.page_url{sql} ORDER BY sp.scraped_at DESC,sp.id DESC"
-            ))?;
-            let urls = statement
-                .query_map(params_from_iter(values), |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(urls)
+            let mut cursor: Option<(String, i64)> = None;
+            loop {
+                let mut arguments = values.to_vec();
+                let boundary = if let Some((date, id)) = &cursor {
+                    arguments.extend([date.clone(), id.to_string()]);
+                    " AND (sp.scraped_at, sp.id) < (?, CAST(? AS INTEGER))"
+                } else {
+                    ""
+                };
+                let mut statement = connection.prepare_cached(&format!(
+                    "SELECT sp.scraped_at, sp.id, sp.page_url,
+                        (SELECT json_group_array(f.local_file_path) FROM page_attachments f
+                         WHERE f.page_id=sp.id AND {SAVED_TORRENT})
+                     {sql}{boundary} ORDER BY sp.scraped_at DESC, sp.id DESC
+                     LIMIT {TORRENT_CANDIDATE_BATCH}"
+                ))?;
+                let rows = statement
+                    .query_map(params_from_iter(&arguments), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let Some((date, id, ..)) = rows.last() else {
+                    break;
+                };
+                cursor = Some((date.clone(), *id));
+                let finished = rows.len() < TORRENT_CANDIDATE_BATCH;
+                let mut missing = Vec::new();
+                for (_, _, url, paths) in rows {
+                    let paths: Vec<String> = serde_json::from_str(&paths)?;
+                    if !paths
+                        .iter()
+                        .any(|path| crate::fs::torrent::local_torrent_file_exists(root, path))
+                    {
+                        missing.push(url);
+                    }
+                }
+                if (!missing.is_empty() && !submit(&missing)?) || finished {
+                    break;
+                }
+            }
+            Ok(())
         })
+    }
+
+    pub(super) fn invalidate_torrent_presence(&self, path: &str) {
+        let path = path.replace('\\', "/");
+        let mut cache = self.runtime.torrent_presence.lock().unwrap();
+        cache.generation = cache.generation.wrapping_add(1);
+        for files in cache.entries.values_mut() {
+            files.remove(&path);
+        }
     }
 
     fn with_torrent_search<T>(
@@ -1104,17 +1271,16 @@ impl Database {
             values.extend([from.into(), to.into()]);
         }
         if query.missing_torrent {
-            sql.push_str(
-                " AND NOT EXISTS(SELECT 1 FROM page_attachments f
-                WHERE f.page_id=sp.id AND length(f.filename)>8
-                  AND lower(substr(f.filename,-8))='.torrent' AND trim(f.local_file_path)<>''",
-            );
+            sql.push_str(&format!(
+                " AND NOT EXISTS(SELECT 1 FROM page_attachments f WHERE f.page_id=sp.id AND {SAVED_TORRENT}"
+            ));
             if let Some(root) = root {
                 if !root.is_dir() {
                     return Err("Library storage unavailable.".into());
                 }
                 let root = root.to_path_buf();
                 let checked = std::cell::RefCell::new(HashMap::<String, bool>::new());
+                let cache = Arc::clone(&self.runtime.torrent_presence);
                 connection.create_scalar_function(
                     "torrent_exists",
                     1,
@@ -1122,9 +1288,9 @@ impl Database {
                     move |ctx| {
                         let path = ctx.get_raw(0).as_str()?;
                         let mut checked = checked.borrow_mut();
-                        Ok(*checked.entry(path.to_owned()).or_insert_with(|| {
-                            crate::fs::torrent::local_torrent_file_exists(&root, path)
-                        }))
+                        Ok(*checked
+                            .entry(path.to_owned())
+                            .or_insert_with(|| TorrentPresence::exists(&cache, &root, path)))
                     },
                 )?;
                 sql.push_str(" AND torrent_exists(f.local_file_path)");

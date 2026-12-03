@@ -271,6 +271,7 @@ struct DatabaseRuntime {
     writer: Mutex<Option<Connection>>,
     creator_catalog: Mutex<creators::CatalogCache>,
     number_backfills: Mutex<HashSet<NumberField>>,
+    torrent_presence: Arc<Mutex<torrents::TorrentPresence>>,
 }
 
 struct ReadConnectionPool {
@@ -550,6 +551,7 @@ impl Database {
                     writer: Mutex::new(None),
                     creator_catalog: Mutex::new(creators::CatalogCache::default()),
                     number_backfills: Mutex::new(HashSet::new()),
+                    torrent_presence: Arc::default(),
                 });
                 runtimes.insert(path.clone(), Arc::clone(&runtime));
                 runtime
@@ -936,7 +938,9 @@ impl Database {
         local_file_path: &str,
     ) -> AppResult<()> {
         let connection = self.writer_connection()?;
-        Self::write_page_attachment(&connection, page_id, source_url, filename, local_file_path)
+        Self::write_page_attachment(&connection, page_id, source_url, filename, local_file_path)?;
+        self.invalidate_torrent_presence(local_file_path);
+        Ok(())
     }
 
     pub(crate) fn save_torrent_file(
@@ -957,6 +961,7 @@ impl Database {
         )?;
         if !targeted {
             tx.commit()?;
+            self.invalidate_torrent_presence(local_file_path);
             return Ok(());
         }
         tx.execute(
@@ -972,6 +977,7 @@ impl Database {
             refresh_page_search_index(&tx, page_id)?;
         }
         tx.commit()?;
+        self.invalidate_torrent_presence(local_file_path);
         Ok(())
     }
 

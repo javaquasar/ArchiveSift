@@ -14,6 +14,7 @@ mod knife_filters;
 mod knife_import;
 mod peerlume;
 mod preview_loader;
+mod queue_snapshots;
 mod raw_settings;
 mod storage_settings;
 mod texture_cache;
@@ -51,6 +52,7 @@ use crate::ui::{
 use crate::AppResult;
 use background_executor::{shared_async_runtime, spawn_background};
 use coalescing_worker::CoalescingWorker;
+use queue_snapshots::{QueueSnapshots, SnapshotRequest};
 
 const SQL_QUERY_ROW_LIMIT: usize = 2_000;
 const SQL_QUERY_COLUMN_LIMIT: usize = 256;
@@ -71,13 +73,105 @@ impl UiBackend for EguiBackend {
             "ArchiveSift",
             options,
             Box::new(move |cc| {
-                Ok(Box::new(DesktopApp::new(
+                Ok(Box::new(DesktopSession::start(
                     config.clone(),
                     cc.egui_ctx.clone(),
                 )))
             }),
         )
         .map_err(|error| error.to_string().into())
+    }
+}
+
+struct StartupData {
+    queue: Arc<UrlQueueService>,
+    database_exists: bool,
+    warning: Option<String>,
+}
+
+impl StartupData {
+    fn prepare(config: &AppConfig) -> AppResult<Self> {
+        let queue = Arc::new(UrlQueueService::try_new()?);
+        crate::scraper::global_registry().configure_settings(config.extension_settings.clone());
+        let database_exists = std::path::Path::new(&config.database_path).is_file();
+        let database = Database::new(&config.database_path);
+        let warning = queue
+            .prune_processed(&database)
+            .err()
+            .map(|error| error.to_string());
+        Ok(Self {
+            queue,
+            database_exists,
+            warning,
+        })
+    }
+}
+
+enum DesktopSession {
+    Starting {
+        config: Box<AppConfig>,
+        result: mpsc::Receiver<Result<StartupData, String>>,
+    },
+    Ready(Box<DesktopApp>),
+    Failed(String),
+}
+
+impl DesktopSession {
+    fn start(config: AppConfig, ctx: egui::Context) -> Self {
+        appearance::apply(&ctx, config.appearance);
+        let (sender, result) = repainting_channel(&ctx, 1);
+        let worker_config = config.clone();
+        match spawn_background(move || {
+            let _ = sender
+                .send(StartupData::prepare(&worker_config).map_err(|error| error.to_string()));
+        }) {
+            Ok(()) => Self::Starting {
+                config: Box::new(config),
+                result,
+            },
+            Err(error) => Self::Failed(error),
+        }
+    }
+    fn render(&mut self, ctx: &egui::Context) {
+        if let Self::Starting { config, result } = self {
+            match result.try_recv() {
+                Ok(Ok(startup)) => {
+                    *self = Self::Ready(Box::new(DesktopApp::from_startup(
+                        config.as_ref().clone(),
+                        ctx.clone(),
+                        startup,
+                    )));
+                }
+                Ok(Err(error)) => *self = Self::Failed(error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *self = Self::Failed("The startup worker stopped.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        match self {
+            Self::Ready(app) => app.update_ui(ctx),
+            Self::Starting { .. } => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Opening ArchiveSift…");
+                    });
+                });
+            }
+            Self::Failed(error) => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.heading("Could not open ArchiveSift");
+                    ui.label(error.as_str());
+                });
+            }
+        }
+    }
+}
+
+impl eframe::App for DesktopSession {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render(ctx);
     }
 }
 
@@ -171,7 +265,9 @@ fn metadata_worker(tx: &RepaintingSender<WorkerState>) -> CoalescingWorker<(), M
 struct DesktopApp {
     window: AppWindow,
     queue_service: Arc<UrlQueueService>,
+    queue_snapshots: Option<QueueSnapshots>,
     worker_running: bool,
+    queue_restart_requested: bool,
     state_rx: mpsc::Receiver<WorkerState>,
     state_tx: RepaintingSender<WorkerState>,
     suggestion_worker: CoalescingWorker<SuggestionKind, SuggestionJob>,
@@ -326,12 +422,23 @@ fn suggestion_worker(
 }
 
 impl DesktopApp {
+    #[cfg(test)]
     fn new(config: AppConfig, repaint_context: egui::Context) -> Self {
+        let startup = StartupData::prepare(&config).unwrap();
+        let mut app = Self::from_startup(config, repaint_context, startup);
+        // Most controller tests use a deterministic fixture snapshot.
+        app.queue_snapshots = None;
+        app
+    }
+
+    fn from_startup(
+        config: AppConfig,
+        repaint_context: egui::Context,
+        startup: StartupData,
+    ) -> Self {
         let (agent_result_tx, agent_result_rx) = repainting_channel(&repaint_context, 1);
         let (state_tx, state_rx) = repainting_channel(&repaint_context, UI_RESULT_CHANNEL_CAPACITY);
         let suggestion_worker = suggestion_worker(&state_tx);
-        let queue_service = Arc::new(UrlQueueService::new());
-        crate::scraper::global_registry().configure_settings(config.extension_settings.clone());
 
         let live_presets = Arc::new(RwLock::new(LivePresets {
             tags: config.preset_tags.clone(),
@@ -343,8 +450,7 @@ impl DesktopApp {
         let clipboard_rx = config
             .clipboard_listener_enabled
             .then(|| clipboard_event_channel(&repaint_context));
-        let recover =
-            config.has_download_folder() && std::path::Path::new(&config.database_path).is_file();
+        let recover = config.has_download_folder() && startup.database_exists;
         let mut window = AppWindow::new(config, UiLog::default(), Arc::clone(&live_presets));
         let startup_args = std::env::args_os().skip(1).collect::<Vec<_>>();
         if startup_args.len() == 2 && startup_args[0] == "--install-extension" {
@@ -354,8 +460,10 @@ impl DesktopApp {
         let metadata_worker = metadata_worker(&state_tx);
         let mut app = Self {
             window,
-            queue_service,
+            queue_service: startup.queue,
+            queue_snapshots: Some(QueueSnapshots::new(repaint_context.clone())),
             worker_running: false,
+            queue_restart_requested: false,
             state_rx,
             state_tx,
             suggestion_worker,
@@ -373,11 +481,17 @@ impl DesktopApp {
             agent_result_rx,
         };
 
-        // The SQLite-backed queue restores interrupted work itself. Remove
-        // entries that were fully persisted before a previous unclean exit.
-        let db = Database::new(&app.window.config.database_path);
-        let _ = app.queue_service.prune_processed(&db);
-        app.start_blade_index();
+        if let Some(error) = startup.warning {
+            app.window
+                .log
+                .push(format!("Could not reconcile saved queue entries: {error}"));
+        }
+        if startup.database_exists {
+            app.start_numeric_index(
+                &app.window.config.database_path,
+                NumberField::BLADE_FIELDS.into(),
+            );
+        }
 
         if recover {
             app.window.recover_torrent_operations(&app.repaint_context);
@@ -690,11 +804,19 @@ impl DesktopApp {
         let queue = Arc::clone(&self.queue_service);
         let tx = self.state_tx.clone();
         if let Err(error) = spawn_background(move || {
-            let result = database
-                .missing_torrent_urls(query, &root)
-                .and_then(|urls| queue.enqueue_torrent_downloads(&urls, limit))
-                .map_err(|error| error.to_string());
-            let _ = tx.send(WorkerState::TorrentBatchQueued { limit, result });
+            let mut queued = 0;
+            let error = database
+                .visit_missing_torrent_batches(query, &root, |urls| {
+                    queued += queue.enqueue_torrent_downloads(urls, limit - queued)?;
+                    Ok(queued < limit)
+                })
+                .err()
+                .map(|error| error.to_string());
+            let _ = tx.send(WorkerState::TorrentBatchQueued {
+                limit,
+                queued,
+                error,
+            });
         }) {
             self.window.finish_torrent_batch(limit, Err(error));
         }
@@ -1314,11 +1436,11 @@ impl DesktopApp {
     }
 
     fn start_processor_if_needed(&mut self, config: AppConfig) {
-        if !config.has_download_folder()
-            || self.worker_running
-            || self.queue_service.is_paused()
-            || !self.queue_service.has_pending_work()
-        {
+        if !config.has_download_folder() || self.queue_service.is_paused() {
+            return;
+        }
+        if self.worker_running {
+            self.queue_restart_requested = true;
             return;
         }
 
@@ -1421,18 +1543,19 @@ impl DesktopApp {
                         w.invalidate_library_sites();
                         w.log.push("Queue finished.");
                     }
-                    let cfg = self.window.config.clone();
-                    self.start_processor_if_needed(cfg);
+                    if std::mem::take(&mut self.queue_restart_requested) {
+                        self.start_processor_if_needed(self.window.config.clone());
+                    }
                 }
                 WorkerState::QueueFinished(Err(error)) => {
                     self.worker_running = false;
+                    self.queue_restart_requested = false;
+                    self.queue_service.pause();
                     {
                         let w = &mut self.window;
                         w.error = Some(error.clone());
                         w.log.push(format!("Queue failed: {}", error));
                     }
-                    let cfg = self.window.config.clone();
-                    self.start_processor_if_needed(cfg);
                 }
                 WorkerState::ContentFinished {
                     url,
@@ -1450,10 +1573,20 @@ impl DesktopApp {
                         self.window.torrent_import_finished(result);
                     }
                 }
-                WorkerState::TorrentBatchQueued { limit, result } => {
-                    let start = result.as_ref().is_ok_and(|queued| *queued > 0);
+                WorkerState::TorrentBatchQueued {
+                    limit,
+                    queued,
+                    error,
+                } => {
+                    let result = match error {
+                        Some(error) if queued > 0 => Err(format!(
+                            "{queued} downloads were queued before the scan stopped: {error}",
+                        )),
+                        Some(error) => Err(error),
+                        None => Ok(queued),
+                    };
                     self.window.finish_torrent_batch(limit, result);
-                    if start {
+                    if queued > 0 {
                         self.start_processor_if_needed(self.window.config.clone());
                     }
                 }
@@ -1719,24 +1852,30 @@ impl DesktopApp {
             }
         }
 
-        // Load a bounded slice only when the queue or its details are visible.
-        {
-            let window = &mut self.window;
-            let rows = window.needs_queue_rows();
-            let details = window.queue_failures();
-            if rows || details.is_some() {
-                let range = if rows {
-                    window.queue_visible_range.clone()
-                } else {
-                    0..0
-                };
-                window.queue_snapshot =
-                    Arc::new(self.queue_service.snapshot_for_ui(range, details));
+        let request = SnapshotRequest {
+            range: if self.window.needs_queue_rows() {
+                self.window.queue_visible_range.clone()
             } else {
-                // Lightweight update: just the paused flag and in-progress items
-                // (typically ≤ 16 entries), no full pending clone.
-                let s = self.queue_service.snapshot_light();
-                window.queue_snapshot = Arc::new(s);
+                0..0
+            },
+            failures: self.window.queue_failures(),
+        };
+        if let Some(snapshots) = &mut self.queue_snapshots {
+            match snapshots.update(ctx, &self.queue_service, request, self.worker_running) {
+                Some(Ok(snapshot)) => self.window.queue_snapshot = Arc::new(snapshot),
+                Some(Err(error)) => self
+                    .window
+                    .log
+                    .push(format!("Could not read the download queue: {error}")),
+                None => {}
+            }
+        } else {
+            #[cfg(test)]
+            {
+                self.window.queue_snapshot = Arc::new(
+                    self.queue_service
+                        .snapshot_for_ui(request.range, request.failures),
+                );
             }
         }
 
@@ -2314,7 +2453,8 @@ impl DesktopApp {
 enum WorkerState {
     TorrentBatchQueued {
         limit: usize,
-        result: Result<usize, String>,
+        queued: usize,
+        error: Option<String>,
     },
     TorrentImported {
         database_path: String,
@@ -2442,6 +2582,10 @@ fn run_queue_processor(
     runtime.block_on(async move {
         use futures::stream::FuturesUnordered;
 
+        if !queue_service.try_has_pending_work()? {
+            return Ok(());
+        }
+        queue_service.prepare_processor()?;
         let base_dir = config.effective_download_dir();
         let concurrency = max_parallel.max(1);
 
@@ -2451,12 +2595,13 @@ fn run_queue_processor(
             Box<dyn std::future::Future<Output = (String, QueueJob, AppResult<Vec<String>>)> + Send>,
         >;
         let mut active: FuturesUnordered<BoxedFut> = FuturesUnordered::new();
+        let mut persistence_error = None;
 
         loop {
             // Fill up to concurrency limit when not paused.
-            while !queue_service.is_paused() && active.len() < concurrency {
-                match queue_service.take_next_job() {
-                    Some((url, job)) => {
+            while persistence_error.is_none() && !queue_service.is_paused() && active.len() < concurrency {
+                match queue_service.try_take_next_job() {
+                    Ok(Some((url, job))) => {
                         let mut config = config.clone();
                         // Read the latest preset tags/categories from the shared
                         // RwLock so changes made in the UI take effect immediately
@@ -2508,12 +2653,19 @@ fn run_queue_processor(
                             (url, job, result)
                         }));
                     }
-                    None => break,
+                    Ok(None) => break,
+                    Err(error) => {
+                        persistence_error = Some(error);
+                        break;
+                    }
                 }
             }
 
             if active.is_empty() {
-                if queue_service.has_pending_work() {
+                if let Some(error) = persistence_error {
+                    return Err(error);
+                }
+                if queue_service.try_has_pending_work()? {
                     // Paused with items still in queue — wait.
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     continue;
@@ -2524,44 +2676,34 @@ fn run_queue_processor(
             // Wait for any task to complete.
             if let Some((url, job, result)) = active.next().await {
                 let repair = job != QueueJob::Full;
-                match &result {
-                    Ok(_) => queue_service.mark_finished(&url),
-                    Err(error) => {
-                        let kind = crate::services::url_queue::download_failure_kind(error.as_ref());
-                        queue_service.mark_failed_with_kind(&url, &error.to_string(), kind);
+                let result = result.and_then(|discovered| {
+                    if discovered.is_empty() {
+                        queue_service.mark_finished(&url)?;
+                        Ok(None)
+                    } else {
+                        let db = Database::new(&config.database_path);
+                        queue_service.finish_listing(&db, &url, discovered).map(Some)
+                    }
+                });
+                if let Err(error) = &result {
+                    let kind = url_queue::download_failure_kind(error.as_ref());
+                    if let Err(save_error) = queue_service.mark_failed_with_kind(&url, &error.to_string(), kind) {
+                        persistence_error.get_or_insert_with(|| {
+                            format!("Could not record the queue result: {save_error}. Original error: {error}").into()
+                        });
+                        continue;
                     }
                 }
                 progress.finish_page(result.is_err());
                 match result {
-                    Ok(discovered) if !discovered.is_empty() => {
-                        // Listing page — re-enqueue discovered content URLs (and next page).
+                    Ok(Some(report)) => {
                         log.push(format!(
-                            "Listing [{}]: {} URL{} discovered",
-                            url,
-                            discovered.len(),
-                            if discovered.len() == 1 { "" } else { "s" }
+                            "Listing [{url}]: {} links found, {} queued, {} invalid, {} duplicate or processed",
+                            report.loaded, report.queued_successfully, report.empty_or_invalid,
+                            report.duplicate_or_processed,
                         ));
-                        let db = Database::new(&config.database_path);
-                        match queue_service.enqueue_urls_summary(&db, discovered, false) {
-                            Ok(report) => {
-                                log.push(format!(
-                                    "Queue update: loaded {}, queued {}, skipped invalid/empty {}, skipped duplicate/processed {}",
-                                    report.loaded,
-                                    report.queued_successfully,
-                                    report.empty_or_invalid,
-                                    report.duplicate_or_processed
-                                ));
-                                debug_assert!(report.decisions.is_empty());
-                            }
-                            Err(error) => {
-                                log.push(format!(
-                                    "Failed to enqueue discovered URLs from [{}]: {}",
-                                    url, error
-                                ));
-                            }
-                        }
                     }
-                    Ok(_) => {
+                    Ok(None) => {
                         let message = if job == QueueJob::Torrent {
                             "Torrent file saved."
                         } else {
@@ -3549,6 +3691,37 @@ mod startup_ui_tests {
         text
     }
 
+    #[test]
+    fn startup_renders_a_frame_before_the_queue_is_ready() {
+        let context = egui::Context::default();
+        let (sender, result) = repainting_channel(&context, 1);
+        let root = tempfile::tempdir().unwrap();
+        let config = AppConfig {
+            database_path: root.path().join("library.sqlite3").display().to_string(),
+            clipboard_listener_enabled: false,
+            ..Default::default()
+        };
+        let mut session = DesktopSession::Starting {
+            config: Box::new(config),
+            result,
+        };
+        let first = context.run(egui::RawInput::default(), |ctx| session.render(ctx));
+        assert_labels(&first, &["Opening ArchiveSift…"]);
+
+        assert!(sender
+            .send(Ok(StartupData {
+                queue: Arc::new(UrlQueueService::with_registry_and_queue_path(
+                    crate::scraper::ScraperRegistry::with_public_scrapers(),
+                    root.path().join("queue.sqlite3"),
+                )),
+                database_exists: false,
+                warning: None,
+            }))
+            .is_ok());
+        let ready = context.run(egui::RawInput::default(), |ctx| session.render(ctx));
+        assert_labels(&ready, &["Scrape", "Search"]);
+    }
+
     fn assert_labels(output: &egui::FullOutput, expected: &[&str]) {
         let text = rendered_text(output);
         for expected in expected {
@@ -3615,7 +3788,7 @@ mod startup_ui_tests {
             "https://example.test/active",
             "https://example.test/pending",
         ] {
-            app.queue_service.mark_failed(url, "Fixture");
+            app.queue_service.mark_failed(url, "Fixture").unwrap();
             assert!(app.queue_service.retry_failure(url).unwrap());
         }
         assert!(app.queue_service.take_next_job().is_some());
@@ -3967,7 +4140,8 @@ mod startup_ui_tests {
         let (mut app, _root, context) = test_app(true);
         let url = "https://example.test/fixture";
         app.queue_service
-            .mark_failed(url, "Fixture download failed");
+            .mark_failed(url, "Fixture download failed")
+            .unwrap();
         app.queue_service.pause();
         let size = egui::vec2(800.0, 600.0);
         let output = render(&mut app, &context, size, Vec::new());
@@ -4036,16 +4210,16 @@ mod startup_ui_tests {
         };
         save(0, "first.png");
         app.queue_service.enqueue_image_repair(url).unwrap();
-        app.queue_service.mark_failed_with_kind(
-            url,
-            "Fixture image failed",
-            QueueFailureKind::Download,
-        );
-        app.queue_service.mark_failed_with_kind(
-            "https://example.test/unrelated",
-            "Other credentials missing",
-            QueueFailureKind::Authorization,
-        );
+        app.queue_service
+            .mark_failed_with_kind(url, "Fixture image failed", QueueFailureKind::Download)
+            .unwrap();
+        app.queue_service
+            .mark_failed_with_kind(
+                "https://example.test/unrelated",
+                "Other credentials missing",
+                QueueFailureKind::Authorization,
+            )
+            .unwrap();
         app.queue_service.pause();
 
         let size = egui::vec2(1900.0, 1400.0);
@@ -4106,7 +4280,7 @@ mod startup_ui_tests {
             Some((url.into(), QueueJob::Images))
         );
         save(1, "second.png");
-        app.queue_service.mark_finished(url);
+        app.queue_service.mark_finished(url).unwrap();
         app.state_tx
             .send(WorkerState::ContentFinished {
                 url: url.into(),
@@ -4130,8 +4304,11 @@ mod startup_ui_tests {
         let (mut app, _root, context) = test_app(true);
         let url = "https://example.test/only";
         app.queue_service
-            .mark_failed("https://example.test/other", "Other failure");
-        app.queue_service.mark_failed(url, "Retry this one");
+            .mark_failed("https://example.test/other", "Other failure")
+            .unwrap();
+        app.queue_service
+            .mark_failed(url, "Retry this one")
+            .unwrap();
         app.queue_service.pause();
         let size = egui::vec2(1900.0, 1400.0);
         let output = render(&mut app, &context, size, Vec::new());
@@ -4175,8 +4352,11 @@ mod startup_ui_tests {
             .unwrap();
 
         app.queue_service
-            .mark_failed("https://example.test/other", "Other failure");
-        app.queue_service.mark_failed(url, "Remove this failure");
+            .mark_failed("https://example.test/other", "Other failure")
+            .unwrap();
+        app.queue_service
+            .mark_failed(url, "Remove this failure")
+            .unwrap();
         app.queue_service.pause();
 
         let size = egui::vec2(1900.0, 1400.0);
@@ -4200,7 +4380,8 @@ mod startup_ui_tests {
         let (mut app, _root, context) = test_app(false);
         for number in 0..12 {
             app.queue_service
-                .mark_failed(&format!("https://example.test/{number}"), "Failed");
+                .mark_failed(&format!("https://example.test/{number}"), "Failed")
+                .unwrap();
         }
         let size = egui::vec2(1900.0, 1400.0);
         let output = render(&mut app, &context, size, Vec::new());
