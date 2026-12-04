@@ -15,6 +15,7 @@ mod knife_import;
 mod peerlume;
 mod preview_loader;
 mod queue_snapshots;
+mod rating;
 mod raw_settings;
 mod storage_settings;
 mod texture_cache;
@@ -1160,7 +1161,7 @@ impl DesktopApp {
         }
     }
 
-    fn refresh_downloaded_images(&mut self) {
+    fn refresh_current_search(&mut self) {
         self.cancel_metadata();
         let window = &mut self.window;
         let service = SearchService::new(Database::new(&window.config.database_path));
@@ -1176,7 +1177,7 @@ impl DesktopApp {
         if let Err(error) = spawn_background(move || {
             let result = reload_search_window(&service, &refresh, limit, &cancellation)
                 .map_err(|error| error.to_string());
-            let _ = state_tx.send(WorkerState::DownloadSearchRefreshed { seq, result });
+            let _ = state_tx.send(WorkerState::SearchRefreshed { seq, result });
         }) {
             window.running = false;
             window.log.push(error);
@@ -1298,6 +1299,28 @@ impl DesktopApp {
                 },
             };
             let _ = state_tx.send(worker_state);
+        }) {
+            self.window.running = false;
+            self.window.error = Some(error);
+        }
+    }
+
+    fn start_set_page_rating(&mut self, page_id: i64, rating: Option<u8>) {
+        self.cancel_metadata();
+        let database_path = self.window.config.database_path.clone();
+        let state_tx = self.state_tx.clone();
+        self.window.running = true;
+        self.window.error = None;
+        if let Err(error) = spawn_background(move || {
+            let result = Database::new(&database_path)
+                .set_page_rating(page_id, rating)
+                .map_err(|error| error.to_string());
+            let _ = state_tx.send(WorkerState::PageRatingUpdated {
+                database_path,
+                page_id,
+                rating,
+                result,
+            });
         }) {
             self.window.running = false;
             self.window.error = Some(error);
@@ -1659,15 +1682,15 @@ impl DesktopApp {
                         }
                     }
                 }
-                WorkerState::DownloadSearchRefreshed { seq, result } => {
+                WorkerState::SearchRefreshed { seq, result } => {
                     if seq == self.window.search_seq {
                         self.window.running = false;
                         match result {
-                            Ok(page) => self.window.apply_download_refresh(page),
+                            Ok(page) => self.window.apply_search_refresh(page),
                             Err(error) => self
                                 .window
                                 .log
-                                .push(format!("Could not refresh downloaded images: {error}")),
+                                .push(format!("Could not refresh image results: {error}")),
                         }
                     }
                 }
@@ -1762,6 +1785,23 @@ impl DesktopApp {
                         Err(error) => {
                             w.error = Some(format!("{}: {}", message, error));
                             w.log.push(format!("{}: {}", message, error));
+                        }
+                    }
+                }
+                WorkerState::PageRatingUpdated {
+                    database_path,
+                    page_id,
+                    rating,
+                    result,
+                } => {
+                    if self.window.config.database_path == database_path {
+                        self.cancel_metadata();
+                        self.window.running = false;
+                        match result {
+                            Ok(()) => self.window.apply_page_rating(page_id, rating),
+                            Err(error) => {
+                                self.window.error = Some(format!("Could not save rating: {error}"));
+                            }
                         }
                     }
                 }
@@ -2119,6 +2159,9 @@ impl DesktopApp {
                     is_favorite,
                     refresh,
                 } => self.start_set_favorite(database_path, image_id, is_favorite, refresh),
+                UiCommand::SetPageRating { page_id, rating } => {
+                    self.start_set_page_rating(page_id, rating);
+                }
                 UiCommand::SetActorGender {
                     database_path,
                     actor_name,
@@ -2362,8 +2405,8 @@ impl DesktopApp {
                 self.window.invalidate_library_sites();
             }
         }
-        if self.window.take_download_refresh() {
-            self.refresh_downloaded_images();
+        if self.window.take_search_refresh() {
+            self.refresh_current_search();
         }
 
         let paused_without_active_work =
@@ -2503,7 +2546,7 @@ enum WorkerState {
         database_path: String,
         result: Result<String, String>,
     },
-    DownloadSearchRefreshed {
+    SearchRefreshed {
         seq: u64,
         result: Result<SearchResultPage, String>,
     },
@@ -2551,6 +2594,12 @@ enum WorkerState {
         results: Result<SearchMutationResult, String>,
     },
     FavoriteUpdated(Result<SearchMutationResult, String>),
+    PageRatingUpdated {
+        database_path: String,
+        page_id: i64,
+        rating: Option<u8>,
+        result: Result<(), String>,
+    },
     ActorGenderUpdated(Result<Vec<SearchImageResult>, String>),
     PrimaryActorUpdated(Result<Vec<SearchImageResult>, String>),
     DeleteFinished {
@@ -3754,6 +3803,15 @@ mod startup_ui_tests {
             .unwrap_or_else(|| panic!("Missing click target {label:?}"))
             .1
             .center();
+        click_position(app, context, size, pos)
+    }
+
+    fn click_position(
+        app: &mut DesktopApp,
+        context: &egui::Context,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
         for pressed in [true, false] {
             let _ = render(
                 app,
@@ -3771,6 +3829,44 @@ mod startup_ui_tests {
             );
         }
         render(app, context, size, Vec::new())
+    }
+
+    fn result_star_row(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        let mut stars: Vec<_> = rendered_text(output)
+            .into_iter()
+            .filter(|(text, _)| text == "★" || text == "☆")
+            .collect();
+        let row_y = stars
+            .last()
+            .expect("Rating stars should be visible")
+            .1
+            .center()
+            .y;
+        stars.retain(|(_, bounds)| (bounds.center().y - row_y).abs() < 2.0);
+        stars.sort_by(|(_, a), (_, b)| a.min.x.total_cmp(&b.min.x));
+        assert_eq!(stars.len(), 5, "Rating must have five stars on one row");
+        stars
+    }
+
+    fn click_result_star(
+        app: &mut DesktopApp,
+        context: &egui::Context,
+        size: egui::Vec2,
+        output: &egui::FullOutput,
+        score: usize,
+    ) -> egui::FullOutput {
+        let position = result_star_row(output)[score - 1].1.center();
+        let mut output = click_position(app, context, size, position);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.window.running {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Rating write did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            output = render(app, context, size, Vec::new());
+        }
+        output
     }
 
     #[test]
@@ -4098,6 +4194,7 @@ mod startup_ui_tests {
             page_id: 1,
             url: "https://example.test/page".into(),
             title: "First result".into(),
+            rating: None,
             attributes: Arc::new(Vec::new()),
         });
         app.window.set_search_results(vec![SearchImageResult {
@@ -4113,8 +4210,18 @@ mod startup_ui_tests {
         let output = render(&mut app, &context, size, Vec::new());
         assert_labels(
             &output,
-            &["Run Search", "Filters (0)", "Results (1)", "First result"],
+            &[
+                "Newest",
+                "Min ★",
+                "Run Search",
+                "Filters (0)",
+                "Results (1)",
+                "First result",
+            ],
         );
+        assert!(result_star_row(&output)
+            .iter()
+            .all(|(_, bounds)| bounds.bottom() < size.y));
         let (label, bounds) = rendered_text(&output)
             .into_iter()
             .find(|(label, _)| label == "First result")
@@ -4127,7 +4234,15 @@ mod startup_ui_tests {
             .iter()
             .any(|(label, _)| label == "Details"));
         let output = click_label_at_size(&mut app, &context, &output, "First result", size);
-        assert_labels(&output, &["Details", "Back to results", "Links and paths"]);
+        assert_labels(
+            &output,
+            &[
+                "Details",
+                "Back to results",
+                "Gallery rating",
+                "Links and paths",
+            ],
+        );
         assert!(!rendered_text(&output)
             .iter()
             .any(|(label, _)| label == "Results (1)"));
@@ -4499,6 +4614,26 @@ mod startup_ui_tests {
         click_label(&mut app, &context, &output, "Apply filters");
         let output = wait_for_label(&mut app, &context, size, "Results (1)");
         assert_labels(&output, &["Site retired-example ×"]);
+        let displayed_rating = |output: &egui::FullOutput| {
+            result_star_row(output)
+                .iter()
+                .filter(|(text, _)| text == "★")
+                .count()
+        };
+        assert_eq!(displayed_rating(&output), 0);
+        let output = click_result_star(&mut app, &context, size, &output, 4);
+        assert_eq!(displayed_rating(&output), 4);
+        assert!(!rendered_text(&output)
+            .iter()
+            .any(|(text, _)| text == "Gallery rating" || text == "Details"));
+        let output = click_label(&mut app, &context, &output, "Newest");
+        let output = click_label(&mut app, &context, &output, "Highest rating");
+        let output = click_label(&mut app, &context, &output, "Min ★");
+        let output = click_label(&mut app, &context, &output, "4★");
+        assert_labels(&output, &["Rating ↓", "4★+", "Apply filters"]);
+        click_label(&mut app, &context, &output, "Apply filters");
+        let output = wait_for_label(&mut app, &context, size, "Results (1)");
+        assert_labels(&output, &["Sort Highest rating ×", "Rating 4★+ ×"]);
         let output = click_label(&mut app, &context, &output, "retired-example");
         let output = click_label(&mut app, &context, &output, "other-example");
         assert_labels(
@@ -4527,6 +4662,37 @@ mod startup_ui_tests {
         assert_labels(
             &output,
             &["Site retired-example ×", "Fixture for retired-example"],
+        );
+        assert_eq!(displayed_rating(&output), 4);
+        let output = click_result_star(&mut app, &context, size, &output, 3);
+        assert_eq!(displayed_rating(&output), 3);
+        assert!(!rendered_text(&output)
+            .iter()
+            .any(|(text, _)| text == "Release rating"));
+        let read_rating = || {
+            database
+                .search_images(&SearchQuery {
+                    site_key: Some("retired-example".into()),
+                    ..Default::default()
+                })
+                .unwrap()[0]
+                .page
+                .rating
+        };
+        assert_eq!(read_rating(), Some(3));
+        let output = click_result_star(&mut app, &context, size, &output, 3);
+        assert_eq!(displayed_rating(&output), 0);
+        assert_eq!(read_rating(), None);
+        let output = click_label(&mut app, &context, &output, "Newest");
+        let output = click_label(&mut app, &context, &output, "Lowest rating");
+        let output = click_label(&mut app, &context, &output, "Min ★");
+        let output = click_label(&mut app, &context, &output, "1★");
+        assert_labels(&output, &["Rating ↑", "1★+", "Apply filters"]);
+        click_label(&mut app, &context, &output, "Apply filters");
+        let output = wait_for_label(&mut app, &context, size, "No torrents match these filters.");
+        assert_labels(
+            &output,
+            &["0 torrent cards", "Sort Lowest rating ×", "Rating 1★+ ×"],
         );
     }
 

@@ -239,6 +239,7 @@ impl AgentService {
                     page_id: cursor.page_id,
                     sort_order: cursor.sort_order,
                     image_id: cursor.image_id,
+                    page_rating: None,
                 });
                 let page = self
                     .database()?
@@ -269,6 +270,7 @@ impl AgentService {
                     categories: args.categories,
                     year: args.year,
                     missing_torrent: args.missing_torrent,
+                    rating: Default::default(),
                     offset: args.offset,
                 };
                 let page = self
@@ -393,6 +395,7 @@ impl SearchArgs {
             categories: self.categories.clone(),
             channels: self.channels.clone(),
             favorites_only: self.favorites_only,
+            rating: Default::default(),
             page_id: self.page_id,
         }
     }

@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -21,9 +21,9 @@ use crate::db::KnifeFilterOptions;
 use crate::fs::structured::actor_folder_name;
 use crate::models::{
     DateBrowseDirection, DateGroup, DateGroupCursor, DateGroupPage, DeleteMode,
-    ExtensionFilterScope, PageKind, QueueFailureKind, SearchCursor, SearchImageResult,
-    SearchPageSummary, SearchQuery, SearchResultPage, TorrentFacet, TorrentImage, UrlQueueDecision,
-    UrlQueueOutcome, UrlQueueReport,
+    ExtensionFilterScope, PageKind, QueueFailureKind, RatingOptions, RatingSort, SearchCursor,
+    SearchImageResult, SearchPageSummary, SearchQuery, SearchResultPage, TorrentFacet,
+    TorrentImage, UrlQueueDecision, UrlQueueOutcome, UrlQueueReport,
 };
 use crate::scraper::ScraperRegistry;
 use crate::ui::{truncate, QueueProgress, SearchRefresh, UiCommand, UiLog};
@@ -95,6 +95,7 @@ struct SearchForm {
     knife: crate::models::KnifeFilters,
     channels: String,
     favorites_only: bool,
+    rating: RatingOptions,
 }
 
 impl SearchForm {
@@ -127,6 +128,7 @@ impl SearchForm {
             extension_filters: Vec::new(),
             channels: split_filter_values(&self.channels),
             favorites_only: self.favorites_only,
+            rating: self.rating,
             page_id: None,
         }
     }
@@ -216,7 +218,7 @@ pub struct AppWindow {
     library_sites: Option<Vec<String>>,
     library_profiles: Vec<String>,
     pub(super) download_status: DownloadStatus,
-    download_refresh: bool,
+    search_refresh_pending: bool,
     search_filters_open: bool,
     search_detail_open: bool,
     torrent_mode: bool,
@@ -384,7 +386,7 @@ impl AppWindow {
             library_sites: None,
             library_profiles: Vec::new(),
             download_status: DownloadStatus::default(),
-            download_refresh: false,
+            search_refresh_pending: false,
             search_filters_open: false,
             search_detail_open: false,
             torrent_mode: false,
@@ -1526,15 +1528,48 @@ impl AppWindow {
             .iter()
             .any(|image| image.page_url() == url)
         {
-            self.download_refresh = true;
+            self.search_refresh_pending = true;
         }
     }
 
-    pub(super) fn take_download_refresh(&mut self) -> bool {
-        !self.running && !self.date_browse_loading && std::mem::take(&mut self.download_refresh)
+    pub(super) fn apply_page_rating(&mut self, page_id: i64, rating: Option<u8>) {
+        self.torrent_library.apply_page_rating(page_id, rating);
+        if self
+            .search_results
+            .iter()
+            .any(|result| result.page_id() == page_id)
+        {
+            let mut summaries = HashMap::new();
+            for result in Arc::make_mut(&mut self.search_results)
+                .iter_mut()
+                .filter(|result| result.page_id() == page_id)
+            {
+                let summary = summaries
+                    .entry(Arc::as_ptr(&result.page))
+                    .or_insert_with(|| {
+                        Arc::new(SearchPageSummary {
+                            rating,
+                            ..result.page.as_ref().clone()
+                        })
+                    });
+                result.page = Arc::clone(summary);
+            }
+        }
+        if !self.date_browse_active
+            && !self.recent_pages_active
+            && self.applied_search.rating != RatingOptions::default()
+        {
+            self.search_refresh_pending = true;
+        }
     }
 
-    pub(super) fn apply_download_refresh(&mut self, page: SearchResultPage) {
+    pub(super) fn take_search_refresh(&mut self) -> bool {
+        !self.running
+            && !self.date_browse_loading
+            && std::mem::take(&mut self.search_refresh_pending)
+    }
+
+    pub(super) fn apply_search_refresh(&mut self, page: SearchResultPage) {
         self.preview_cache.clear();
         self.preview_loader.advance_generation();
         self.original_loader.advance_generation();
@@ -2085,11 +2120,15 @@ impl AppWindow {
             self.viewer_delete_confirm = None;
         }
         if self.torrent_mode {
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
             self.torrent_library.render_with_downloads(
                 ui,
                 &self.config,
                 self.library_sites.as_deref().unwrap_or_default(),
                 &mut self.download_status,
+                !self.running,
             );
             return;
         }
@@ -2211,7 +2250,7 @@ impl AppWindow {
 
         // ── Layout constants ──────────────────────────────────────────────────
         const IMG_W: f32 = 120.0; // displayed image side length
-        const ROW_H: f32 = 205.0; // image(120) + checkbox(20) + 3 text lines + spacing
+        const ROW_H: f32 = 225.0; // Preview, selection, title, rating and metadata.
 
         // cell_w = exactly the image-button width so nothing sticks out sideways.
         let btn_pad = ui.spacing().button_padding.x;
@@ -2400,6 +2439,17 @@ impl AppWindow {
                                                 }
                                             });
 
+                                            let page_id = result.page_id();
+                                            if let Some(rating) = super::rating::result_stars(
+                                                ui,
+                                                (page_id, result.image_id),
+                                                "Gallery rating",
+                                                result.page.rating,
+                                                !self.running,
+                                            ) {
+                                                self.pending_command = Some(UiCommand::SetPageRating { page_id, rating });
+                                            }
+
                                             // Actors / source — egui truncates to cell_w with "…".
                                             let actors = result.actors();
                                             if !actors.is_empty() {
@@ -2477,6 +2527,9 @@ impl AppWindow {
                                 metadata_to_request.insert(result.image_id);
                             }
                             ui.add(egui::Label::new(egui::RichText::new(result.page_title()).heading()).wrap().selectable(true));
+                            if let Some(rating) = super::rating::edit_stars(ui, "Gallery rating", result.page.rating, !self.running) {
+                                self.pending_command = Some(UiCommand::SetPageRating { page_id: result.page_id(), rating });
+                            }
                             if !result.page_url().starts_with("urn:archivesift:knife:") {
                                 ui.hyperlink_to("Open scene/page", result.page_url());
                             }
@@ -3009,6 +3062,7 @@ impl AppWindow {
                     });
                 }
             }
+            super::rating::search_controls(ui, &mut self.search_form.rating);
             let enter = (text.lost_focus() || tags.lost_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui
@@ -3063,7 +3117,9 @@ impl AppWindow {
             SearchRefresh::Query(query) => query,
             SearchRefresh::RecentPages(_) => return,
         };
-        let filter_count = image_filter_count(&query) + usize::from(!query.text.is_empty());
+        let filter_count = image_filter_count(&query)
+            + usize::from(!query.text.is_empty())
+            + usize::from(query.rating.sort != RatingSort::Newest);
         if query.page_id.is_some() && !self.date_browse_active {
             ui.weak("Showing images from one saved card");
         }
@@ -3088,6 +3144,24 @@ impl AppWindow {
                         }
                     }
                     if !self.date_browse_active {
+                        if query.rating.sort != RatingSort::Newest
+                            && filter_chip(
+                                ui,
+                                "Sort",
+                                super::rating::sort_label(query.rating.sort),
+                                &mut remaining,
+                            )
+                        {
+                            self.search_form.rating.sort = RatingSort::Newest;
+                            removed = true;
+                        }
+                        if let Some(minimum) = query.rating.minimum {
+                            if filter_chip(ui, "Rating", &format!("{minimum}★+"), &mut remaining)
+                            {
+                                self.search_form.rating.minimum = None;
+                                removed = true;
+                            }
+                        }
                         if !query.text.is_empty()
                             && filter_chip(ui, "Text", &query.text, &mut remaining)
                         {
@@ -3464,6 +3538,7 @@ impl AppWindow {
                 page_id: card.page_id,
                 title: card.content_title().into(),
                 url: card.page_url.clone(),
+                rating: card.rating,
                 attributes: Arc::default(),
             });
             let at = |index| {
@@ -4621,6 +4696,23 @@ impl AppWindow {
                 );
                 ui.separator();
                 ui.label(crate::ui::truncate(&group.title, 60));
+                if let Some(result) = self
+                    .search_results
+                    .iter()
+                    .find(|image| image.page_id() == group.page_id)
+                {
+                    if let Some(rating) = super::rating::edit_stars(
+                        ui,
+                        "Gallery rating",
+                        result.page.rating,
+                        !self.running,
+                    ) {
+                        self.pending_command = Some(UiCommand::SetPageRating {
+                            page_id: group.page_id,
+                            rating,
+                        });
+                    }
+                }
             }
 
             // Apply clicks outside the borrow of `self` fields.
@@ -5816,6 +5908,7 @@ mod tests {
                 page_id: 1,
                 title: "Page".to_string(),
                 url: "https://demo.test/page".to_string(),
+                rating: None,
                 attributes: Arc::clone(&attributes),
             }),
             source_url: format!("https://demo.test/{image_id}.jpg"),
@@ -6058,6 +6151,7 @@ mod tests {
                     page_id: 1,
                     sort_order: 0,
                     image_id: 1,
+                    page_rating: None,
                 }),
             },
             false,
@@ -6118,6 +6212,7 @@ mod tests {
             page_id: 1,
             sort_order: 0,
             image_id: 1,
+            page_rating: None,
         };
         window.set_search_page(
             SearchResultPage {
@@ -6131,6 +6226,7 @@ mod tests {
             page_id: 2,
             sort_order: 3,
             image_id: 9,
+            page_rating: None,
         };
 
         window.refresh_search_page(SearchResultPage {
@@ -6490,6 +6586,7 @@ fn image_filter_count(query: &SearchQuery) -> usize {
         + query.extension_filters.len()
         + query.channels.len()
         + usize::from(query.favorites_only)
+        + usize::from(query.rating.minimum.is_some())
 }
 
 pub(super) fn site_selector(ui: &mut egui::Ui, id: &str, selected: &mut String, sites: &[String]) {

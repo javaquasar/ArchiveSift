@@ -376,7 +376,7 @@ fn read_cards(connection: &Connection, ids: &[i64]) -> AppResult<Vec<TorrentCard
         return Ok(vec![]);
     }
     let placeholders = vec!["?"; ids.len()].join(",");
-    let mut statement = connection.prepare(&format!("SELECT sp.id,sp.site_key,sp.page_url,sp.title,tc.primary_studio,tc.directory,tc.revision,tc.primary_image_id,tc.folder_name FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE tc.page_id IN ({placeholders})"))?;
+    let mut statement = connection.prepare(&format!("SELECT sp.id,sp.site_key,sp.page_url,sp.title,tc.primary_studio,tc.directory,tc.revision,tc.primary_image_id,tc.folder_name,sp.user_rating FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE tc.page_id IN ({placeholders})"))?;
     let headers = statement
         .query_map(params_from_iter(ids), |r| {
             Ok(TorrentCard {
@@ -389,6 +389,7 @@ fn read_cards(connection: &Connection, ids: &[i64]) -> AppResult<Vec<TorrentCard
                 revision: r.get(6)?,
                 primary_image_id: r.get(7)?,
                 folder_name: r.get(8)?,
+                rating: r.get(9)?,
                 attributes: vec![],
                 images: vec![],
                 attachments: vec![],
@@ -442,8 +443,8 @@ fn read_cards(connection: &Connection, ids: &[i64]) -> AppResult<Vec<TorrentCard
 }
 
 fn read_card(connection: &Connection, page_id: i64) -> AppResult<TorrentCard> {
-    let mut card = connection.query_row("SELECT sp.id,sp.site_key,sp.page_url,sp.title,tc.primary_studio,tc.directory,tc.revision,tc.primary_image_id,tc.folder_name FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE tc.page_id=?1", [page_id], |r| Ok(TorrentCard {
-        page_id:r.get(0)?,site_key:r.get(1)?,page_url:r.get(2)?,title:r.get(3)?,primary_studio:r.get(4)?,directory:r.get(5)?,revision:r.get(6)?,primary_image_id:r.get(7)?,folder_name:r.get(8)?,attributes:vec![],images:vec![],attachments:vec![]
+    let mut card = connection.query_row("SELECT sp.id,sp.site_key,sp.page_url,sp.title,tc.primary_studio,tc.directory,tc.revision,tc.primary_image_id,tc.folder_name,sp.user_rating FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE tc.page_id=?1", [page_id], |r| Ok(TorrentCard {
+        page_id:r.get(0)?,site_key:r.get(1)?,page_url:r.get(2)?,title:r.get(3)?,primary_studio:r.get(4)?,directory:r.get(5)?,revision:r.get(6)?,primary_image_id:r.get(7)?,folder_name:r.get(8)?,rating:r.get(9)?,attributes:vec![],images:vec![],attachments:vec![]
     }))?;
     card.attributes = batch_load_page_attributes(connection, &[page_id])?
         .remove(&page_id)
@@ -495,6 +496,54 @@ mod tests {
                 .collect(),
         };
         db.upsert_scraped_item(&page).unwrap().page_id
+    }
+
+    #[test]
+    fn torrent_rating_sort_and_minimum_apply_before_pagination() {
+        use crate::models::RatingOptions;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::new(directory.path().join("library.sqlite3"));
+        database.initialize().unwrap();
+        let ids: Vec<_> = (1..=42)
+            .map(|id| searchable_page(&database, id, &[]))
+            .collect();
+        database.set_page_rating(ids[0], Some(5)).unwrap();
+        database.set_page_rating(ids[41], Some(1)).unwrap();
+
+        let mut query = TorrentQuery {
+            rating: RatingOptions {
+                sort: RatingSort::Highest,
+                minimum: None,
+            },
+            ..Default::default()
+        };
+        let first = database.search_torrent_summaries(&query).unwrap();
+        assert_eq!(first.total, 42);
+        assert_eq!(first.cards.len(), 40);
+        assert_eq!(first.cards[0].page_id, ids[0]);
+        assert_eq!(first.cards[1].page_id, ids[41]);
+        query.offset = 40;
+        let second = database.search_torrent_summaries(&query).unwrap();
+        assert_eq!(
+            second
+                .cards
+                .iter()
+                .map(|card| card.page_id)
+                .collect::<Vec<_>>(),
+            [ids[2], ids[1]]
+        );
+
+        query.offset = 0;
+        query.rating.sort = RatingSort::Lowest;
+        assert_eq!(
+            database.search_torrents(&query).unwrap().cards[0].page_id,
+            ids[41]
+        );
+        query.rating.minimum = Some(2);
+        let filtered = database.search_torrent_summaries(&query).unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.cards[0].rating, Some(5));
     }
 
     #[test]
@@ -1015,12 +1064,11 @@ impl Database {
                WHERE pa.page_id=sp.id AND a.kind='content_title' AND trim(a.value)<>'' ORDER BY a.id LIMIT 1),sp.title),
              (SELECT COUNT(*) FROM page_images pi WHERE pi.page_id=sp.id),
              (SELECT COUNT(*) FROM page_attachments f WHERE f.page_id=sp.id),
-             sp.page_url
-             FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE sp.id IN ({placeholders})
-             ORDER BY sp.scraped_at DESC,sp.id DESC"))?;
-        let cards = statement
+             sp.page_url, sp.user_rating
+             FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE sp.id IN ({placeholders})"))?;
+        let mut summaries = statement
             .query_map(params_from_iter(&ids), |r| {
-                Ok(TorrentSummary {
+                let summary = TorrentSummary {
                     page_id: r.get(0)?,
                     site_key: r.get(1)?,
                     primary_studio: r.get(2)?,
@@ -1028,9 +1076,15 @@ impl Database {
                     image_count: r.get(4)?,
                     attachment_count: r.get(5)?,
                     page_url: r.get(6)?,
-                })
+                    rating: r.get(7)?,
+                };
+                Ok((summary.page_id, summary))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let cards = ids
+            .into_iter()
+            .filter_map(|id| summaries.remove(&id))
+            .collect();
         Ok(TorrentSummaryPage { cards, total })
     }
 
@@ -1046,8 +1100,9 @@ impl Database {
                 params_from_iter(values),
                 |row| row.get(0),
             )?;
+            let rating_order = super::page_rating_order("sp", query.rating.sort);
             let mut statement = connection.prepare(&format!(
-                "SELECT sp.id{sql} ORDER BY sp.scraped_at DESC,sp.id DESC LIMIT 40 OFFSET {}",
+                "SELECT sp.id{sql} ORDER BY {rating_order}sp.scraped_at DESC,sp.id DESC LIMIT 40 OFFSET {}",
                 query.offset
             ))?;
             let ids = statement
@@ -1151,6 +1206,7 @@ impl Database {
             " FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE 1=1",
         );
         let mut values = Vec::<String>::new();
+        super::append_minimum_rating(&mut sql, &mut values, "sp", query.rating.minimum);
         if !query.text.trim().is_empty() {
             sql.push_str(" AND (instr(lower(sp.title),lower(?))>0 OR EXISTS(SELECT 1 FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id WHERE pa.page_id=sp.id AND instr(a.normalized_value,lower(?))>0))
 ");

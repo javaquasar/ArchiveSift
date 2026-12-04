@@ -1,4 +1,4 @@
-use super::MetadataAttribute;
+use super::{MetadataAttribute, RatingOptions};
 use std::collections::BTreeMap;
 
 pub(crate) const TORRENT_UNAVAILABLE_NOTICE: &str = "Torrent unavailable";
@@ -18,6 +18,7 @@ pub struct TorrentQuery {
     pub categories: Vec<String>,
     pub year: String,
     pub missing_torrent: bool,
+    pub rating: RatingOptions,
     pub offset: usize,
 }
 
@@ -86,6 +87,7 @@ pub struct TorrentAttachment {
 #[derive(Clone, Debug)]
 pub struct TorrentCard {
     pub page_id: i64,
+    pub rating: Option<u8>,
     pub site_key: String,
     pub page_url: String,
     pub title: String,
@@ -256,6 +258,7 @@ pub struct TorrentPage {
 #[derive(Clone, Debug)]
 pub struct TorrentSummary {
     pub page_id: i64,
+    pub rating: Option<u8>,
     pub page_url: String,
     pub site_key: String,
     pub primary_studio: String,

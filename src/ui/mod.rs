@@ -393,6 +393,10 @@ pub enum UiCommand {
         is_favorite: bool,
         refresh: SearchRefresh,
     },
+    SetPageRating {
+        page_id: i64,
+        rating: Option<u8>,
+    },
     SetActorGender {
         database_path: String,
         actor_name: String,

@@ -21,7 +21,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{DatabaseError, FileStoreError};
 use crate::models::{
-    DateBrowseDirection, DateGroup, DateGroupCursor, DateGroupPage, MetadataAttribute,
+    DateBrowseDirection, DateGroup, DateGroupCursor, DateGroupPage, MetadataAttribute, RatingSort,
     ScrapedImage, ScrapedItem, SearchCursor, SearchImageResult, SearchPageSummary, SearchQuery,
     SearchResultPage,
 };
@@ -655,6 +655,7 @@ impl Database {
                 favorite_count INTEGER NOT NULL DEFAULT 0,
                 pending_image_count INTEGER NOT NULL DEFAULT 0,
                 download_state TEXT NOT NULL DEFAULT 'pending',
+                user_rating INTEGER CHECK (user_rating IN (1, 2, 3, 4, 5)),
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 scraped_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -817,6 +818,12 @@ impl Database {
                 path: self.path.clone(),
                 source,
             })?;
+        initialize_page_ratings(&mut connection).map_err(|source| {
+            DatabaseError::InitializeSchema {
+                path: self.path.clone(),
+                source,
+            }
+        })?;
 
         let derived_data_migrated = connection
             .query_row(
@@ -1488,6 +1495,27 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_page_rating(&self, page_id: i64, rating: Option<u8>) -> AppResult<()> {
+        if rating.is_some_and(|rating| !(1..=5).contains(&rating)) {
+            return Err("A rating must be between 1 and 5 stars.".into());
+        }
+        self.initialize()?;
+        let changed = self
+            .writer_connection()?
+            .execute(
+                "UPDATE source_pages SET user_rating = ?1 WHERE id = ?2",
+                params![rating, page_id],
+            )
+            .map_err(|source| DatabaseError::ExecuteStatement {
+                operation: "set_page_rating",
+                source,
+            })?;
+        if changed == 0 {
+            return Err("The item to rate no longer exists.".into());
+        }
+        Ok(())
+    }
+
     pub fn set_favorite(&self, image_id: i64, is_favorite: bool) -> AppResult<()> {
         let mut connection = self.writer_connection()?;
         let transaction =
@@ -1905,7 +1933,8 @@ impl Database {
                 images.is_favorite,
                 page_images.thumbnail_path,
                 source_pages.scraped_at,
-                page_images.sort_order
+                page_images.sort_order,
+                source_pages.user_rating
             FROM images
             INNER JOIN page_images ON page_images.image_id = images.id
             INNER JOIN source_pages ON source_pages.id = page_images.page_id
@@ -1920,6 +1949,7 @@ impl Database {
         if query.favorites_only {
             sql.push_str(" AND images.is_favorite = 1");
         }
+        append_minimum_rating(&mut sql, &mut params, "source_pages", query.rating.minimum);
 
         if let Some(site_key) = query
             .site_key
@@ -2019,36 +2049,11 @@ impl Database {
         }
 
         if let Some(cursor) = cursor {
-            sql.push_str(
-                r#"
-                AND (
-                    source_pages.scraped_at < ?
-                    OR (source_pages.scraped_at = ? AND source_pages.id < ?)
-                    OR (
-                        source_pages.scraped_at = ? AND source_pages.id = ?
-                        AND page_images.sort_order > ?
-                    )
-                    OR (
-                        source_pages.scraped_at = ? AND source_pages.id = ?
-                        AND page_images.sort_order = ? AND images.id > ?
-                    )
-                )
-                "#,
-            );
-            params.push(cursor.scraped_at.clone());
-            params.push(cursor.scraped_at.clone());
-            params.push(cursor.page_id.to_string());
-            params.push(cursor.scraped_at.clone());
-            params.push(cursor.page_id.to_string());
-            params.push(cursor.sort_order.to_string());
-            params.push(cursor.scraped_at.clone());
-            params.push(cursor.page_id.to_string());
-            params.push(cursor.sort_order.to_string());
-            params.push(cursor.image_id.to_string());
+            append_image_cursor(&mut sql, &mut params, cursor, query.rating.sort);
         }
-
+        let rating_order = page_rating_order("source_pages", query.rating.sort);
         sql.push_str(&format!(
-            " ORDER BY source_pages.scraped_at DESC, source_pages.id DESC, page_images.sort_order ASC, images.id ASC LIMIT {}",
+            " ORDER BY {rating_order}source_pages.scraped_at DESC, source_pages.id DESC, page_images.sort_order ASC, images.id ASC LIMIT {}",
             page_size + 1
         ));
 
@@ -2060,21 +2065,7 @@ impl Database {
                     source,
                 })?;
         let rows = statement
-            .query_map(params_from_iter(params.iter()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, i64>(10)?,
-                ))
-            })
+            .query_map(params_from_iter(params.iter()), RawRow::read)
             .map_err(|source| DatabaseError::QueryRows {
                 operation: "search_images",
                 source,
@@ -2167,7 +2158,8 @@ impl Database {
                 images.is_favorite,
                 page_images.thumbnail_path,
                 source_pages.scraped_at,
-                page_images.sort_order
+                page_images.sort_order,
+                source_pages.user_rating
             FROM images
             INNER JOIN page_images ON page_images.image_id = images.id
             INNER JOIN source_pages ON source_pages.id = page_images.page_id
@@ -2181,32 +2173,7 @@ impl Database {
         );
         let mut params = Vec::<String>::new();
         if let Some(cursor) = cursor {
-            sql.push_str(
-                r#"
-                AND (
-                    source_pages.scraped_at < ?
-                    OR (source_pages.scraped_at = ? AND source_pages.id < ?)
-                    OR (
-                        source_pages.scraped_at = ? AND source_pages.id = ?
-                        AND page_images.sort_order > ?
-                    )
-                    OR (
-                        source_pages.scraped_at = ? AND source_pages.id = ?
-                        AND page_images.sort_order = ? AND images.id > ?
-                    )
-                )
-                "#,
-            );
-            params.push(cursor.scraped_at.clone());
-            params.push(cursor.scraped_at.clone());
-            params.push(cursor.page_id.to_string());
-            params.push(cursor.scraped_at.clone());
-            params.push(cursor.page_id.to_string());
-            params.push(cursor.sort_order.to_string());
-            params.push(cursor.scraped_at.clone());
-            params.push(cursor.page_id.to_string());
-            params.push(cursor.sort_order.to_string());
-            params.push(cursor.image_id.to_string());
+            append_image_cursor(&mut sql, &mut params, cursor, RatingSort::Newest);
         }
         sql.push_str(&format!(
             " ORDER BY source_pages.scraped_at DESC, source_pages.id DESC, page_images.sort_order ASC, images.id ASC LIMIT {}",
@@ -2221,21 +2188,7 @@ impl Database {
                     source,
                 })?;
         let rows = statement
-            .query_map(params_from_iter(params.iter()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, i64>(10)?,
-                ))
-            })
+            .query_map(params_from_iter(params.iter()), RawRow::read)
             .map_err(|source| DatabaseError::QueryRows {
                 operation: "search_images_recent_pages",
                 source,
@@ -2296,7 +2249,7 @@ impl Database {
                     images.id, source_pages.id, source_pages.title, source_pages.page_url,
                     images.source_url, images.preview_url, page_images.local_file_path,
                     images.is_favorite, page_images.thumbnail_path, source_pages.scraped_at,
-                    page_images.sort_order
+                    page_images.sort_order, source_pages.user_rating
                 FROM images
                 INNER JOIN page_images ON page_images.image_id = images.id
                 INNER JOIN source_pages ON source_pages.id = page_images.page_id
@@ -2311,21 +2264,7 @@ impl Database {
                         source,
                     })?;
             let rows = statement
-                .query_map(params_from_iter(image_batch.iter()), |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, String>(9)?,
-                        row.get::<_, i64>(10)?,
-                    ))
-                })
+                .query_map(params_from_iter(image_batch.iter()), RawRow::read)
                 .map_err(|source| DatabaseError::QueryRows {
                     operation: "search_images_by_ids",
                     source,
@@ -2764,6 +2703,85 @@ fn fts_literal(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
+fn initialize_page_ratings(connection: &mut Connection) -> rusqlite::Result<()> {
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let has_rating: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('source_pages') WHERE name = 'user_rating')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_rating {
+        transaction.execute(
+            "ALTER TABLE source_pages ADD COLUMN user_rating INTEGER CHECK (user_rating IN (1, 2, 3, 4, 5))",
+            [],
+        )?;
+    }
+    transaction.execute(
+        "CREATE INDEX IF NOT EXISTS idx_source_pages_rating ON source_pages(user_rating DESC, scraped_at DESC, id DESC)",
+        [],
+    )?;
+    transaction.commit()
+}
+
+fn append_minimum_rating(
+    sql: &mut String,
+    params: &mut Vec<String>,
+    table: &str,
+    minimum: Option<u8>,
+) {
+    if let Some(minimum) = minimum {
+        sql.push_str(&format!(" AND {table}.user_rating >= CAST(? AS INTEGER)"));
+        params.push(minimum.to_string());
+    }
+}
+
+fn page_rating_order(table: &str, sort: RatingSort) -> String {
+    match sort {
+        RatingSort::Newest => String::new(),
+        RatingSort::Highest => format!("{table}.user_rating DESC NULLS LAST, "),
+        RatingSort::Lowest => format!("{table}.user_rating ASC NULLS LAST, "),
+    }
+}
+
+fn append_image_cursor(
+    sql: &mut String,
+    params: &mut Vec<String>,
+    cursor: &SearchCursor,
+    sort: RatingSort,
+) {
+    let rank = match sort {
+        RatingSort::Newest => None,
+        RatingSort::Highest => Some(("<", 0)),
+        RatingSort::Lowest => Some((">", 6)),
+    };
+    if let Some((comparison, unrated)) = rank {
+        // The sentinel gives unrated rows the last position in either order.
+        let value = format!("COALESCE(source_pages.user_rating, {unrated})");
+        sql.push_str(&format!(
+            " AND ({value} {comparison} CAST(? AS INTEGER) OR ({value} = CAST(? AS INTEGER) AND ("
+        ));
+        let rating = cursor.page_rating.unwrap_or(unrated).to_string();
+        params.extend([rating.clone(), rating]);
+    } else {
+        sql.push_str(" AND (");
+    }
+    sql.push_str(
+        "(source_pages.scraped_at, source_pages.id) < (?, CAST(? AS INTEGER))
+         OR (source_pages.scraped_at = ? AND source_pages.id = CAST(? AS INTEGER)
+             AND (page_images.sort_order, images.id) > (CAST(? AS INTEGER), CAST(? AS INTEGER)))",
+    );
+    params.extend([
+        cursor.scraped_at.clone(),
+        cursor.page_id.to_string(),
+        cursor.scraped_at.clone(),
+        cursor.page_id.to_string(),
+        cursor.sort_order.to_string(),
+        cursor.image_id.to_string(),
+    ]);
+    sql.push_str(if rank.is_some() { ")))" } else { ")" });
+}
+
 // ── Shared result-building helpers ───────────────────────────────────────────
 
 struct RawRow {
@@ -2778,70 +2796,52 @@ struct RawRow {
     is_favorite: bool,
     scraped_at: String,
     sort_order: i64,
+    page_rating: Option<u8>,
 }
 
 impl RawRow {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            image_id: row.get(0)?,
+            page_id: row.get(1)?,
+            page_title: row.get(2)?,
+            page_url: row.get(3)?,
+            source_url: row.get(4)?,
+            preview_url: row.get(5)?,
+            local_file_path: row.get(6)?,
+            is_favorite: row.get::<_, i64>(7)? != 0,
+            thumbnail_path: row.get(8)?,
+            scraped_at: row.get(9)?,
+            sort_order: row.get(10)?,
+            page_rating: row.get(11)?,
+        })
+    }
+
     fn cursor(&self) -> SearchCursor {
         SearchCursor {
             scraped_at: self.scraped_at.clone(),
             page_id: self.page_id,
             sort_order: self.sort_order,
             image_id: self.image_id,
+            page_rating: self.page_rating,
         }
     }
 }
 
 /// Drains a rusqlite MappedRows iterator into a `Vec<RawRow>`.
 fn collect_raw_rows(
-    rows: impl Iterator<
-        Item = rusqlite::Result<(
-            i64,
-            i64,
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            i64,
-            Option<String>,
-            String,
-            i64,
-        )>,
-    >,
+    rows: impl Iterator<Item = rusqlite::Result<RawRow>>,
 ) -> AppResult<Vec<RawRow>> {
-    let mut raw_rows = Vec::new();
-    for row in rows {
-        let (
-            image_id,
-            page_id,
-            page_title,
-            page_url,
-            source_url,
-            preview_url,
-            local_file_path,
-            is_favorite_int,
-            thumbnail_path,
-            scraped_at,
-            sort_order,
-        ) = row.map_err(|source| DatabaseError::DecodeRow {
-            operation: "collect_search_rows",
-            source,
-        })?;
-        raw_rows.push(RawRow {
-            image_id,
-            page_id,
-            page_title,
-            page_url,
-            source_url,
-            preview_url,
-            local_file_path,
-            thumbnail_path,
-            is_favorite: is_favorite_int != 0,
-            scraped_at,
-            sort_order,
-        });
-    }
-    Ok(raw_rows)
+    rows.map(|row| {
+        row.map_err(|source| {
+            DatabaseError::DecodeRow {
+                operation: "collect_search_rows",
+                source,
+            }
+            .into()
+        })
+    })
+    .collect()
 }
 
 /// Batch-loads attributes for all rows and assembles `SearchImageResult` values.
@@ -2872,6 +2872,7 @@ fn build_results_from_rows(
                 page_id: row.page_id,
                 title: row.page_title.clone(),
                 url: row.page_url.clone(),
+                rating: row.page_rating,
                 attributes,
             })
         });
@@ -2911,6 +2912,7 @@ fn build_lightweight_results_from_rows(raw_rows: Vec<RawRow>) -> Vec<SearchImage
                     page_id: row.page_id,
                     title: row.page_title.clone(),
                     url: row.page_url.clone(),
+                    rating: row.page_rating,
                     attributes: Arc::clone(&empty_attributes),
                 })
             })
@@ -3804,6 +3806,142 @@ mod database_performance_tests {
     }
 
     #[test]
+    fn page_rating_is_shared_by_the_gallery_and_torrent_and_survives_rescraping() {
+        use crate::models::{RatingOptions, TorrentQuery, TORRENT_UNAVAILABLE_NOTICE};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.sqlite3");
+        let database = Database::new(&path);
+        database.initialize().unwrap();
+        let mut pages = Vec::new();
+        for (index, rating) in [Some(5), None, Some(3), Some(5), None]
+            .into_iter()
+            .enumerate()
+        {
+            let mut item = scraped_item(if index == 0 { 2 } else { 1 });
+            item.page_url = format!("https://demo.test/gallery/{index}");
+            item.attributes.push(MetadataAttribute {
+                kind: "notice".into(),
+                label: TORRENT_UNAVAILABLE_NOTICE.into(),
+                value: "unavailable".into(),
+                source_url: None,
+                is_female: None,
+            });
+            let id = database.upsert_scraped_item(&item).unwrap().page_id;
+            database.set_page_rating(id, rating).unwrap();
+            item.title.push_str(" updated");
+            assert_eq!(database.upsert_scraped_item(&item).unwrap().page_id, id);
+            pages.push(id);
+        }
+        // All pages reference the same first image. Ratings belong to their pages.
+        let image_order = |sort| {
+            let query = SearchQuery {
+                rating: RatingOptions {
+                    sort,
+                    minimum: None,
+                },
+                ..Default::default()
+            };
+            let mut cursor = None;
+            let mut results = Vec::new();
+            for _ in 0..6 {
+                let page = database
+                    .search_images_page_lightweight(
+                        &query,
+                        cursor.as_ref(),
+                        1,
+                        &QueryCancellation::default(),
+                    )
+                    .unwrap();
+                results.extend(
+                    page.items
+                        .into_iter()
+                        .map(|image| (image.page_id(), image.page.rating)),
+                );
+                cursor = page.next_cursor;
+            }
+            assert!(cursor.is_none());
+            results
+        };
+        let [first, unrated, middle, high, last] = pages[..] else {
+            panic!("expected five pages")
+        };
+        assert_eq!(
+            image_order(RatingSort::Highest),
+            [
+                (high, Some(5)),
+                (first, Some(5)),
+                (first, Some(5)),
+                (middle, Some(3)),
+                (last, None),
+                (unrated, None),
+            ]
+        );
+        assert_eq!(
+            image_order(RatingSort::Lowest),
+            [
+                (middle, Some(3)),
+                (high, Some(5)),
+                (first, Some(5)),
+                (first, Some(5)),
+                (last, None),
+                (unrated, None),
+            ]
+        );
+
+        let rating = RatingOptions {
+            minimum: Some(4),
+            sort: RatingSort::Highest,
+        };
+        let images = database
+            .search_images(&SearchQuery {
+                rating,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            images
+                .iter()
+                .map(|image| image.page_id())
+                .collect::<Vec<_>>(),
+            [high, first, first]
+        );
+        let torrents = database
+            .search_torrent_summaries(&TorrentQuery {
+                rating,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(torrents.total, 2);
+        assert_eq!(
+            torrents
+                .cards
+                .iter()
+                .map(|card| (card.page_id, card.rating))
+                .collect::<Vec<_>>(),
+            [(high, Some(5)), (first, Some(5))]
+        );
+        assert!(database.set_page_rating(first, Some(0)).is_err());
+        assert!(database.set_page_rating(first, Some(6)).is_err());
+        assert_eq!(
+            Database::new(&path).torrent_card(first).unwrap().rating,
+            Some(5)
+        );
+        database.set_page_rating(first, None).unwrap();
+        assert_eq!(database.torrent_card(first).unwrap().rating, None);
+        assert_eq!(
+            database
+                .search_images(&SearchQuery {
+                    rating,
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn search_combines_exact_site_and_tag_filters() {
         let root = unique_test_root("site_tag_filter");
         let database = Database::new(root.join("test.sqlite3"));
@@ -4448,6 +4586,14 @@ mod database_performance_tests {
         let database = Database::new(&path);
         database.initialize().expect("migrate legacy database");
         let connection = database.connect().expect("inspect migrated database");
+        let rating: Option<u8> = connection
+            .query_row(
+                "SELECT user_rating FROM source_pages WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rating, None);
         let archived: String = connection
             .query_row(
                 "SELECT raw_html FROM page_html_archive WHERE page_id = 1",

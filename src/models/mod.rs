@@ -92,6 +92,20 @@ pub struct UrlQueueReport {
     pub decisions: Vec<UrlQueueDecision>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RatingSort {
+    #[default]
+    Newest,
+    Highest,
+    Lowest,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RatingOptions {
+    pub minimum: Option<u8>,
+    pub sort: RatingSort,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchQuery {
     pub text: String,
@@ -109,6 +123,7 @@ pub struct SearchQuery {
     pub extension_filters: Vec<ExtensionSearchFilter>,
     pub channels: Vec<String>,
     pub favorites_only: bool,
+    pub rating: RatingOptions,
     /// When set, restrict results to images belonging to this specific page.
     pub page_id: Option<i64>,
 }
@@ -187,6 +202,7 @@ pub struct SearchPageSummary {
     pub page_id: i64,
     pub title: String,
     pub url: String,
+    pub rating: Option<u8>,
     /// Base page metadata is retained once per page. Image results without
     /// image-specific metadata point at this same allocation.
     pub attributes: Arc<Vec<MetadataAttribute>>,
@@ -198,6 +214,7 @@ pub struct SearchCursor {
     pub page_id: i64,
     pub sort_order: i64,
     pub image_id: i64,
+    pub page_rating: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -519,6 +536,7 @@ mod tests {
                 page_id: 2,
                 title: "Sample".to_string(),
                 url: "https://demo.example.test/page".to_string(),
+                rating: None,
                 attributes: Arc::clone(&attributes),
             }),
             source_url: "https://demo.example.test/image.jpg".to_string(),

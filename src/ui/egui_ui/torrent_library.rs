@@ -15,8 +15,9 @@ use super::texture_cache::SizedLruCache;
 use crate::app::{parse_comma_list, AppConfig};
 use crate::db::Database;
 use crate::models::{
-    torrent_year_bounds, TorrentCard, TorrentEdit, TorrentFacet, TorrentField, TorrentImage,
-    TorrentQuery, TorrentSummaryPage, TORRENT_UNAVAILABLE_NOTICE, TORRENT_VIDEO_FIELDS,
+    torrent_year_bounds, RatingOptions, RatingSort, TorrentCard, TorrentEdit, TorrentFacet,
+    TorrentField, TorrentImage, TorrentQuery, TorrentSummaryPage, TORRENT_UNAVAILABLE_NOTICE,
+    TORRENT_VIDEO_FIELDS,
 };
 use crate::services::torrent_library::{
     generated_directory, MoveProgress, TorrentLibrary, TorrentMovePlan,
@@ -42,6 +43,7 @@ struct Filters {
     categories: String,
     year: String,
     missing_torrent: bool,
+    rating: RatingOptions,
     facet_suggestions: HashMap<TorrentFacet, (String, Vec<String>)>,
     offset: usize,
 }
@@ -61,6 +63,7 @@ impl Filters {
             categories: parse_comma_list(&self.categories),
             year: self.year.trim().into(),
             missing_torrent: self.missing_torrent,
+            rating: self.rating,
             offset: self.offset,
         }
     }
@@ -120,6 +123,7 @@ fn torrent_filter_count(query: &TorrentQuery) -> usize {
         + usize::from(!query.filename.is_empty())
         + usize::from(!query.video.is_empty())
         + usize::from(query.missing_torrent)
+        + usize::from(query.rating.minimum.is_some())
         + query.actors.len()
         + query.tags.len()
         + query.genres.len()
@@ -238,6 +242,30 @@ impl TorrentLibraryUi {
     }
     pub(super) fn take_command(&mut self) -> Option<crate::ui::UiCommand> {
         self.pending_command.take()
+    }
+
+    pub(super) fn apply_page_rating(&mut self, page_id: i64, rating: Option<u8>) {
+        if let Some(summary) = self
+            .page
+            .cards
+            .iter_mut()
+            .find(|card| card.page_id == page_id)
+        {
+            summary.rating = rating;
+        }
+        if let Some(card) = self
+            .selected
+            .as_mut()
+            .filter(|card| card.page_id == page_id)
+        {
+            Arc::make_mut(card).rating = rating;
+        }
+        if self.applied.rating != RatingOptions::default() {
+            self.applied.offset = 0;
+            self.reload = true;
+        } else if self.busy {
+            self.reload = true;
+        }
     }
 
     pub(super) fn take_description(&mut self) -> Option<(String, String)> {
@@ -592,6 +620,7 @@ impl TorrentLibraryUi {
         config: &AppConfig,
         sites: &[String],
         downloads: &mut DownloadStatus,
+        can_rate: bool,
     ) {
         if (!self.loaded || self.reload) && !self.busy && !self.editing {
             self.load(ui.ctx(), config);
@@ -694,17 +723,17 @@ impl TorrentLibraryUi {
         let selected = self.details_open && self.selected.is_some();
         if selected && ui.available_width() >= 820.0 {
             ui.columns(2, |columns| {
-                self.render_cards(&mut columns[0], config, height, downloads);
-                self.render_details(&mut columns[1], config, height, downloads);
+                self.render_cards(&mut columns[0], config, height, downloads, can_rate);
+                self.render_details(&mut columns[1], config, height, downloads, can_rate);
             });
         } else if selected {
             if !self.editing && ui.button("Back to torrent cards").clicked() {
                 self.details_open = false;
                 ui.ctx().request_repaint();
             }
-            self.render_details(ui, config, ui.available_height(), downloads);
+            self.render_details(ui, config, ui.available_height(), downloads, can_rate);
         } else {
-            self.render_cards(ui, config, height, downloads);
+            self.render_cards(ui, config, height, downloads, can_rate);
         }
         self.confirm(ui.ctx(), config);
     }
@@ -715,6 +744,7 @@ impl TorrentLibraryUi {
         config: &AppConfig,
         height: f32,
         downloads: &DownloadStatus,
+        can_rate: bool,
     ) {
         egui::ScrollArea::vertical()
             .id_salt("torrent_cards")
@@ -757,6 +787,18 @@ impl TorrentLibraryUi {
                             }
                         ));
                         ui.horizontal_wrapped(|ui| {
+                            if let Some(rating) = super::rating::result_stars(
+                                ui,
+                                card.page_id,
+                                "Release rating",
+                                card.rating,
+                                can_rate && can_act,
+                            ) {
+                                self.pending_command = Some(crate::ui::UiCommand::SetPageRating {
+                                    page_id: card.page_id,
+                                    rating,
+                                });
+                            }
                             let image_count = match card.image_count {
                                 0 => "No images".into(),
                                 1 => "1 image".into(),
@@ -834,6 +876,7 @@ impl TorrentLibraryUi {
         config: &AppConfig,
         height: f32,
         downloads: &mut DownloadStatus,
+        can_rate: bool,
     ) {
         egui::ScrollArea::vertical()
             .id_salt((
@@ -842,7 +885,7 @@ impl TorrentLibraryUi {
                 self.selected.as_ref().map(|card| card.page_id),
             ))
             .max_height(height)
-            .show(ui, |ui| self.details(ui, config, downloads));
+            .show(ui, |ui| self.details(ui, config, downloads, can_rate));
     }
 
     fn render_filters(&mut self, ui: &mut egui::Ui, config: &AppConfig, sites: &[String]) {
@@ -853,7 +896,9 @@ impl TorrentLibraryUi {
             offset: query.offset,
             ..draft
         } != query;
-        let applied_count = torrent_filter_count(&query) + usize::from(!query.title.is_empty());
+        let applied_count = torrent_filter_count(&query)
+            + usize::from(!query.title.is_empty())
+            + usize::from(query.rating.sort != RatingSort::Newest);
         let width = ui.available_width();
         let can_search = !self.busy && !self.editing && self.plan.is_none();
         ui.add_enabled_ui(can_search, |ui| {
@@ -872,6 +917,7 @@ impl TorrentLibraryUi {
                 if tags.changed() {
                     self.pending_command = self.filters.facet_changed(TorrentFacet::Tag, config);
                 }
+                super::rating::search_controls(ui, &mut self.filters.rating);
                 ui.checkbox(&mut self.filters.missing_torrent, "Missing .torrent");
                 let enter = (title.lost_focus() || tags.lost_focus())
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -893,11 +939,29 @@ impl TorrentLibraryUi {
                     ui.horizontal_wrapped(|ui| {
                         ui.weak("Applied");
                         let mut remaining = 6;
+                        if query.rating.sort != RatingSort::Newest
+                            && filter_chip(
+                                ui,
+                                "Sort",
+                                super::rating::sort_label(query.rating.sort),
+                                &mut remaining,
+                            )
+                        {
+                            self.filters.rating.sort = RatingSort::Newest;
+                            removed = true;
+                        }
                         if query.missing_torrent
                             && filter_chip(ui, "File", "Missing .torrent", &mut remaining)
                         {
                             self.filters.missing_torrent = false;
                             removed = true;
+                        }
+                        if let Some(minimum) = query.rating.minimum {
+                            if filter_chip(ui, "Rating", &format!("{minimum}★+"), &mut remaining)
+                            {
+                                self.filters.rating.minimum = None;
+                                removed = true;
+                            }
                         }
                         for (label, field, value) in [
                             ("Title", &mut self.filters.title, &query.title),
@@ -1056,7 +1120,13 @@ impl TorrentLibraryUi {
         true
     }
 
-    fn details(&mut self, ui: &mut egui::Ui, config: &AppConfig, downloads: &mut DownloadStatus) {
+    fn details(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &AppConfig,
+        downloads: &mut DownloadStatus,
+        can_rate: bool,
+    ) {
         let Some(card) = self.selected.clone() else {
             return;
         };
@@ -1068,6 +1138,14 @@ impl TorrentLibraryUi {
         if self.editing {
             self.render_editor(ui, config, &card);
             return;
+        }
+        if let Some(rating) =
+            super::rating::edit_stars(ui, "Release rating", card.rating, can_rate && !self.busy)
+        {
+            self.pending_command = Some(crate::ui::UiCommand::SetPageRating {
+                page_id: card.page_id,
+                rating,
+            });
         }
         if card.content_title() != card.title {
             ui.collapsing("Full page title", |ui| {
@@ -2166,7 +2244,13 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    editor.render_with_downloads(ui, config, &[], &mut DownloadStatus::default())
+                    editor.render_with_downloads(
+                        ui,
+                        config,
+                        &[],
+                        &mut DownloadStatus::default(),
+                        true,
+                    )
                 });
             },
         )
