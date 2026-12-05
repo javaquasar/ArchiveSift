@@ -43,6 +43,7 @@ struct Filters {
     categories: String,
     year: String,
     missing_torrent: bool,
+    not_downloaded_only: bool,
     rating: RatingOptions,
     facet_suggestions: HashMap<TorrentFacet, (String, Vec<String>)>,
     offset: usize,
@@ -63,6 +64,7 @@ impl Filters {
             categories: parse_comma_list(&self.categories),
             year: self.year.trim().into(),
             missing_torrent: self.missing_torrent,
+            not_downloaded_only: self.not_downloaded_only,
             rating: self.rating,
             offset: self.offset,
         }
@@ -123,6 +125,7 @@ fn torrent_filter_count(query: &TorrentQuery) -> usize {
         + usize::from(!query.filename.is_empty())
         + usize::from(!query.video.is_empty())
         + usize::from(query.missing_torrent)
+        + usize::from(query.not_downloaded_only)
         + usize::from(query.rating.minimum.is_some())
         + query.actors.len()
         + query.tags.len()
@@ -145,6 +148,7 @@ enum Outcome {
     Planned(TorrentMovePlan),
     Saved(TorrentCard),
     PrimaryImageSaved(TorrentCard),
+    DownloadStatusSaved { page_id: i64, downloaded: bool },
 }
 enum Message {
     Progress(MoveProgress),
@@ -503,6 +507,31 @@ impl TorrentLibraryUi {
                             self.selected = Some(Arc::new(card));
                             self.status = Some("Main image saved.".into());
                         }
+                        Ok(Outcome::DownloadStatusSaved {
+                            page_id,
+                            downloaded,
+                        }) => {
+                            if let Some(summary) = self
+                                .page
+                                .cards
+                                .iter_mut()
+                                .find(|card| card.page_id == page_id)
+                            {
+                                summary.is_downloaded = downloaded;
+                            }
+                            if let Some(card) = self
+                                .selected
+                                .as_mut()
+                                .filter(|card| card.page_id == page_id)
+                            {
+                                Arc::make_mut(card).is_downloaded = downloaded;
+                            }
+                            if self.applied.not_downloaded_only {
+                                self.applied.offset = 0;
+                                self.reload = true;
+                            }
+                            self.status = None;
+                        }
                     }
                     self.recovering = false;
                 }
@@ -582,6 +611,26 @@ impl TorrentLibraryUi {
             self.error = Some(error);
             self.status = None;
         }
+    }
+
+    fn set_downloaded(
+        &mut self,
+        ctx: &egui::Context,
+        config: &AppConfig,
+        page_id: i64,
+        downloaded: bool,
+    ) {
+        let database = Database::new(&config.database_path);
+        self.status = Some("Saving download status…".into());
+        self.job(ctx, move |_, _| {
+            database
+                .set_torrent_downloaded(page_id, downloaded)
+                .map(|()| Outcome::DownloadStatusSaved {
+                    page_id,
+                    downloaded,
+                })
+                .map_err(|error| format!("Could not save download status: {error}"))
+        });
     }
 
     fn load(&mut self, ctx: &egui::Context, config: &AppConfig) {
@@ -752,6 +801,7 @@ impl TorrentLibraryUi {
             .show(ui, |ui| {
                 let mut choose = None;
                 let mut open_folder = None;
+                let mut download_change = None;
                 let can_act = !self.busy && !self.editing && self.plan.is_none();
                 for card in &self.page.cards {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -799,6 +849,11 @@ impl TorrentLibraryUi {
                                     rating,
                                 });
                             }
+                            if let Some(downloaded) =
+                                downloaded_checkbox(ui, card.is_downloaded, can_rate && can_act)
+                            {
+                                download_change = Some((card.page_id, downloaded));
+                            }
                             let image_count = match card.image_count {
                                 0 => "No images".into(),
                                 1 => "1 image".into(),
@@ -839,10 +894,11 @@ impl TorrentLibraryUi {
                         }
                     });
                 }
-                if let Some(id) = open_folder {
+                if let Some((id, downloaded)) = download_change {
+                    self.set_downloaded(ui.ctx(), config, id, downloaded);
+                } else if let Some(id) = open_folder {
                     self.locate_folder(ui.ctx(), config, id);
-                }
-                if let Some(id) = choose {
+                } else if let Some(id) = choose {
                     if self
                         .selected
                         .as_ref()
@@ -918,6 +974,8 @@ impl TorrentLibraryUi {
                     self.pending_command = self.filters.facet_changed(TorrentFacet::Tag, config);
                 }
                 super::rating::search_controls(ui, &mut self.filters.rating);
+                ui.checkbox(&mut self.filters.not_downloaded_only, "Not downloaded")
+                    .on_hover_text("Show releases without the Downloaded checkmark.");
                 ui.checkbox(&mut self.filters.missing_torrent, "Missing .torrent");
                 let enter = (title.lost_focus() || tags.lost_focus())
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -948,6 +1006,12 @@ impl TorrentLibraryUi {
                             )
                         {
                             self.filters.rating.sort = RatingSort::Newest;
+                            removed = true;
+                        }
+                        if query.not_downloaded_only
+                            && filter_chip(ui, "Status", "Not downloaded", &mut remaining)
+                        {
+                            self.filters.not_downloaded_only = false;
                             removed = true;
                         }
                         if query.missing_torrent
@@ -1139,14 +1203,23 @@ impl TorrentLibraryUi {
             self.render_editor(ui, config, &card);
             return;
         }
-        if let Some(rating) =
-            super::rating::edit_stars(ui, "Release rating", card.rating, can_rate && !self.busy)
-        {
-            self.pending_command = Some(crate::ui::UiCommand::SetPageRating {
-                page_id: card.page_id,
-                rating,
-            });
-        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(rating) =
+                super::rating::edit_stars(ui, "Release rating", card.rating, can_rate && !self.busy)
+            {
+                self.pending_command = Some(crate::ui::UiCommand::SetPageRating {
+                    page_id: card.page_id,
+                    rating,
+                });
+            }
+            if let Some(downloaded) = downloaded_checkbox(
+                ui,
+                card.is_downloaded,
+                can_rate && !self.busy && self.plan.is_none(),
+            ) {
+                self.set_downloaded(ui.ctx(), config, card.page_id, downloaded);
+            }
+        });
         if card.content_title() != card.title {
             ui.collapsing("Full page title", |ui| {
                 ui.add(egui::Label::new(&card.title).wrap().selectable(true));
@@ -1919,6 +1992,13 @@ fn leading_covers(card: &TorrentCard) -> usize {
     0
 }
 
+fn downloaded_checkbox(ui: &mut egui::Ui, mut downloaded: bool, enabled: bool) -> Option<bool> {
+    ui.add_enabled(enabled, egui::Checkbox::new(&mut downloaded, "Downloaded"))
+        .on_hover_text("Mark whether you have downloaded the release content.")
+        .changed()
+        .then_some(downloaded)
+}
+
 fn folder_button(ui: &mut egui::Ui, config: &AppConfig, enabled: bool) -> bool {
     let configured = config.has_download_folder();
     let response = ui
@@ -2096,6 +2176,34 @@ mod tests {
         assert_eq!(query.studio, "Example, LLC");
         assert_eq!(query.tags, ["Saved", "Example tag"]);
         assert_eq!(query.genres, ["Drama"]);
+    }
+
+    #[test]
+    fn download_status_can_be_changed_in_the_filtered_card_list() {
+        let (_root, config, db, mut editor, ctx) = fixture();
+        let id = editor.page.cards[0].page_id;
+        editor.details_open = false;
+        click(&mut editor, &config, &ctx, "Not downloaded");
+        click(&mut editor, &config, &ctx, "Apply filters");
+        finish(&mut editor);
+        assert!(editor.applied.not_downloaded_only);
+        assert_eq!(editor.page.total, 1);
+
+        click(&mut editor, &config, &ctx, "Downloaded");
+        finish(&mut editor);
+        assert!(db.torrent_card(id).unwrap().is_downloaded);
+        render(&mut editor, &config, &ctx, vec![]);
+        finish(&mut editor);
+        assert_eq!(editor.page.total, 0);
+
+        click(&mut editor, &config, &ctx, "Status Not downloaded ×");
+        finish(&mut editor);
+        assert!(editor.page.cards[0].is_downloaded);
+        click(&mut editor, &config, &ctx, "Downloaded");
+        finish(&mut editor);
+        assert!(!editor.page.cards[0].is_downloaded);
+        assert!(!db.torrent_card(id).unwrap().is_downloaded);
+        assert!(!editor.details_open);
     }
 
     #[test]

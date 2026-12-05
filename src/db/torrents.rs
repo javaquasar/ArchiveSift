@@ -103,6 +103,7 @@ pub(super) fn initialize(connection: &mut Connection) -> AppResult<()> {
             primary_studio TEXT NOT NULL DEFAULT '', directory TEXT,
             folder_name TEXT,
             primary_image_id INTEGER REFERENCES images(id) ON DELETE SET NULL,
+            is_downloaded INTEGER NOT NULL DEFAULT 0 CHECK (is_downloaded IN (0, 1)),
             revision INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS page_attribute_overrides (
@@ -126,23 +127,21 @@ pub(super) fn initialize(connection: &mut Connection) -> AppResult<()> {
         INSERT OR IGNORE INTO app_schema_migrations(migration_key) VALUES('torrent-library-v1');
     "#,
     )?;
-    let has_primary_image = tx
+    let card_columns = tx
         .prepare("PRAGMA table_info(torrent_cards)")?
         .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .iter()
-        .any(|name| name == "primary_image_id");
-    if !has_primary_image {
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !card_columns.iter().any(|name| name == "primary_image_id") {
         tx.execute_batch("ALTER TABLE torrent_cards ADD COLUMN primary_image_id INTEGER REFERENCES images(id) ON DELETE SET NULL;")?;
     }
-    let has_folder_name = tx
-        .prepare("PRAGMA table_info(torrent_cards)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .iter()
-        .any(|name| name == "folder_name");
-    if !has_folder_name {
+    if !card_columns.iter().any(|name| name == "folder_name") {
         tx.execute_batch("ALTER TABLE torrent_cards ADD COLUMN folder_name TEXT;")?;
+    }
+    if !card_columns.iter().any(|name| name == "is_downloaded") {
+        tx.execute_batch(
+            "ALTER TABLE torrent_cards ADD COLUMN is_downloaded INTEGER NOT NULL DEFAULT 0
+             CHECK (is_downloaded IN (0, 1));",
+        )?;
     }
     let attachment_columns = tx
         .prepare("PRAGMA table_info(page_attachments)")?
@@ -376,7 +375,7 @@ fn read_cards(connection: &Connection, ids: &[i64]) -> AppResult<Vec<TorrentCard
         return Ok(vec![]);
     }
     let placeholders = vec!["?"; ids.len()].join(",");
-    let mut statement = connection.prepare(&format!("SELECT sp.id,sp.site_key,sp.page_url,sp.title,tc.primary_studio,tc.directory,tc.revision,tc.primary_image_id,tc.folder_name,sp.user_rating FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE tc.page_id IN ({placeholders})"))?;
+    let mut statement = connection.prepare(&format!("SELECT sp.id,sp.site_key,sp.page_url,sp.title,tc.primary_studio,tc.directory,tc.revision,tc.primary_image_id,tc.folder_name,sp.user_rating,tc.is_downloaded FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE tc.page_id IN ({placeholders})"))?;
     let headers = statement
         .query_map(params_from_iter(ids), |r| {
             Ok(TorrentCard {
@@ -390,6 +389,7 @@ fn read_cards(connection: &Connection, ids: &[i64]) -> AppResult<Vec<TorrentCard
                 primary_image_id: r.get(7)?,
                 folder_name: r.get(8)?,
                 rating: r.get(9)?,
+                is_downloaded: r.get(10)?,
                 attributes: vec![],
                 images: vec![],
                 attachments: vec![],
@@ -443,8 +443,8 @@ fn read_cards(connection: &Connection, ids: &[i64]) -> AppResult<Vec<TorrentCard
 }
 
 fn read_card(connection: &Connection, page_id: i64) -> AppResult<TorrentCard> {
-    let mut card = connection.query_row("SELECT sp.id,sp.site_key,sp.page_url,sp.title,tc.primary_studio,tc.directory,tc.revision,tc.primary_image_id,tc.folder_name,sp.user_rating FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE tc.page_id=?1", [page_id], |r| Ok(TorrentCard {
-        page_id:r.get(0)?,site_key:r.get(1)?,page_url:r.get(2)?,title:r.get(3)?,primary_studio:r.get(4)?,directory:r.get(5)?,revision:r.get(6)?,primary_image_id:r.get(7)?,folder_name:r.get(8)?,rating:r.get(9)?,attributes:vec![],images:vec![],attachments:vec![]
+    let mut card = connection.query_row("SELECT sp.id,sp.site_key,sp.page_url,sp.title,tc.primary_studio,tc.directory,tc.revision,tc.primary_image_id,tc.folder_name,sp.user_rating,tc.is_downloaded FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE tc.page_id=?1", [page_id], |r| Ok(TorrentCard {
+        page_id:r.get(0)?,site_key:r.get(1)?,page_url:r.get(2)?,title:r.get(3)?,primary_studio:r.get(4)?,directory:r.get(5)?,revision:r.get(6)?,primary_image_id:r.get(7)?,folder_name:r.get(8)?,rating:r.get(9)?,is_downloaded:r.get(10)?,attributes:vec![],images:vec![],attachments:vec![]
     }))?;
     card.attributes = batch_load_page_attributes(connection, &[page_id])?
         .remove(&page_id)
@@ -544,6 +544,51 @@ mod tests {
         let filtered = database.search_torrent_summaries(&query).unwrap();
         assert_eq!(filtered.total, 1);
         assert_eq!(filtered.cards[0].rating, Some(5));
+    }
+
+    #[test]
+    fn torrent_download_status_survives_rescraping_and_filters_independently_of_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::new(directory.path().join("library.sqlite3"));
+        database.initialize().unwrap();
+        let marked = searchable_page(&database, 1, &[]);
+        let with_file = searchable_page(&database, 2, &[]);
+        {
+            let mut connection = database.writer_connection().unwrap();
+            connection
+                .execute_batch("ALTER TABLE torrent_cards DROP COLUMN is_downloaded;")
+                .unwrap();
+            initialize(&mut connection).unwrap();
+        }
+        assert!(!database.torrent_card(marked).unwrap().is_downloaded);
+        assert!(!database.torrent_card(with_file).unwrap().is_downloaded);
+        database
+            .save_page_attachment(
+                with_file,
+                "https://example.test/release.torrent",
+                "release.torrent",
+                "release.torrent",
+            )
+            .unwrap();
+        database.set_torrent_downloaded(marked, true).unwrap();
+        assert_eq!(searchable_page(&database, 1, &[]), marked);
+        assert!(database.torrent_card(marked).unwrap().is_downloaded);
+
+        let mut query = TorrentQuery {
+            not_downloaded_only: true,
+            ..Default::default()
+        };
+        let page = database.search_torrent_summaries(&query).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.cards[0].page_id, with_file);
+        assert!(!page.cards[0].is_downloaded);
+
+        query.missing_torrent = true;
+        assert_eq!(database.search_torrents(&query).unwrap().total, 0);
+        database.set_torrent_downloaded(marked, false).unwrap();
+        let page = database.search_torrents(&query).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.cards[0].page_id, marked);
     }
 
     #[test]
@@ -1009,6 +1054,18 @@ impl Database {
         read_card(&connection, page_id)
     }
 
+    pub(crate) fn set_torrent_downloaded(&self, page_id: i64, downloaded: bool) -> AppResult<()> {
+        self.initialize()?;
+        let changed = self.writer_connection()?.execute(
+            "UPDATE torrent_cards SET is_downloaded = ?2 WHERE page_id = ?1",
+            params![page_id, downloaded],
+        )?;
+        if changed == 0 {
+            return Err("The torrent card no longer exists.".into());
+        }
+        Ok(())
+    }
+
     pub fn torrent_card_cancellable(
         &self,
         page_id: i64,
@@ -1064,7 +1121,7 @@ impl Database {
                WHERE pa.page_id=sp.id AND a.kind='content_title' AND trim(a.value)<>'' ORDER BY a.id LIMIT 1),sp.title),
              (SELECT COUNT(*) FROM page_images pi WHERE pi.page_id=sp.id),
              (SELECT COUNT(*) FROM page_attachments f WHERE f.page_id=sp.id),
-             sp.page_url, sp.user_rating
+             sp.page_url, sp.user_rating, tc.is_downloaded
              FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE sp.id IN ({placeholders})"))?;
         let mut summaries = statement
             .query_map(params_from_iter(&ids), |r| {
@@ -1077,6 +1134,7 @@ impl Database {
                     attachment_count: r.get(5)?,
                     page_url: r.get(6)?,
                     rating: r.get(7)?,
+                    is_downloaded: r.get(8)?,
                 };
                 Ok((summary.page_id, summary))
             })?
@@ -1207,6 +1265,9 @@ impl Database {
         );
         let mut values = Vec::<String>::new();
         super::append_minimum_rating(&mut sql, &mut values, "sp", query.rating.minimum);
+        if query.not_downloaded_only {
+            sql.push_str(" AND tc.is_downloaded = 0");
+        }
         if !query.text.trim().is_empty() {
             sql.push_str(" AND (instr(lower(sp.title),lower(?))>0 OR EXISTS(SELECT 1 FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id WHERE pa.page_id=sp.id AND instr(a.normalized_value,lower(?))>0))
 ");

@@ -18,6 +18,7 @@ pub struct TorrentQuery {
     pub categories: Vec<String>,
     pub year: String,
     pub missing_torrent: bool,
+    pub not_downloaded_only: bool,
     pub rating: RatingOptions,
     pub offset: usize,
 }
@@ -88,6 +89,7 @@ pub struct TorrentAttachment {
 pub struct TorrentCard {
     pub page_id: i64,
     pub rating: Option<u8>,
+    pub is_downloaded: bool,
     pub site_key: String,
     pub page_url: String,
     pub title: String,
@@ -259,6 +261,7 @@ pub struct TorrentPage {
 pub struct TorrentSummary {
     pub page_id: i64,
     pub rating: Option<u8>,
+    pub is_downloaded: bool,
     pub page_url: String,
     pub site_key: String,
     pub primary_studio: String,

@@ -270,6 +270,7 @@ impl AgentService {
                     categories: args.categories,
                     year: args.year,
                     missing_torrent: args.missing_torrent,
+                    not_downloaded_only: false,
                     rating: Default::default(),
                     offset: args.offset,
                 };
