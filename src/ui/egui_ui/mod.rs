@@ -4782,6 +4782,8 @@ mod startup_ui_tests {
                 );
                 delta = -110.0;
             }
+            // Let the reopened or scrolled popup lay out its hit targets before clicking.
+            let menu = render(&mut app, &context, size, Vec::new());
             assert_labels(&menu, &[site]);
             let draft = click_label(&mut app, &context, &menu, site);
             output = click_label(&mut app, &context, &draft, "Apply filters");
