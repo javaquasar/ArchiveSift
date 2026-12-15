@@ -166,6 +166,7 @@ packages. See the architecture document for configuration and template packaging
 - `plugins/demo-parser` — public HTML/API extension compiled for either runtime
 - `tools/plugin-packager` — validated component packaging and manifest generation
 - `docs/EXTENSION_ARCHITECTURE.md` — architecture and UML diagrams
+- [Release plans](docs/releases/README.md) — implementation tasks, verification procedures and release history
 - `src/services` — queue, download, search, and thumbnail services
 - `src/db` — SQLite persistence and queries
 - `src/ui` — desktop interface
