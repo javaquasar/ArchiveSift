@@ -14,8 +14,8 @@ pub(super) fn search_controls(ui: &mut egui::Ui, rating: &mut RatingOptions) {
         .width(76.0)
         .selected_text(match rating.sort {
             RatingSort::Newest => "Newest",
-            RatingSort::Highest => "Rating ↓",
-            RatingSort::Lowest => "Rating ↑",
+            RatingSort::Highest => "High rating",
+            RatingSort::Lowest => "Low rating",
         })
         .show_ui(ui, |ui| {
             ui.set_min_width(105.0);

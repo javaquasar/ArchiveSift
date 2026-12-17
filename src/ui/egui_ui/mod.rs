@@ -4848,7 +4848,7 @@ mod startup_ui_tests {
         let output = click_label(&mut app, &context, &output, "Highest rating");
         let output = click_label(&mut app, &context, &output, "Min ★");
         let output = click_label(&mut app, &context, &output, "4★");
-        assert_labels(&output, &["Rating ↓", "4★+", "Apply filters"]);
+        assert_labels(&output, &["High rating", "4★+", "Apply filters"]);
         click_label(&mut app, &context, &output, "Apply filters");
         let output = wait_for_label(&mut app, &context, size, "Results (1)");
         assert_labels(&output, &["Sort Highest rating ×", "Rating 4★+ ×"]);
@@ -4905,7 +4905,7 @@ mod startup_ui_tests {
         let output = click_label(&mut app, &context, &output, "Lowest rating");
         let output = click_label(&mut app, &context, &output, "Min ★");
         let output = click_label(&mut app, &context, &output, "1★");
-        assert_labels(&output, &["Rating ↑", "1★+", "Apply filters"]);
+        assert_labels(&output, &["Low rating", "1★+", "Apply filters"]);
         click_label(&mut app, &context, &output, "Apply filters");
         let output = wait_for_label(&mut app, &context, size, "No torrents match these filters.");
         assert_labels(
