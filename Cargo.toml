@@ -1,6 +1,6 @@
 [package]
 name = "archive-sift"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "A desktop content collector, downloader, and searchable local archive"
@@ -14,6 +14,13 @@ resolver = "2"
 
 [lib]
 name = "archive_sift"
+
+[features]
+search-benchmark = []
+
+[[example]]
+name = "search_benchmark"
+required-features = ["search-benchmark"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

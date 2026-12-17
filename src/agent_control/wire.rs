@@ -30,7 +30,7 @@ impl ErrorCode {
                 "Set a valid ARCHIVESIFT_CONTROL_TOKEN using the agent host's secret facility."
             }
             Self::PermissionDenied => {
-                "Queue changes and downloads require a separate permission in Settings."
+                "This tool requires its own permission under Settings → Agent access."
             }
             Self::InvalidArguments => {
                 "The tool name or arguments do not match the advertised schema."

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use sha1::Digest;
 
 use crate::db::{Database, FileDownloadStore};
-use crate::error::IncompleteAttachments;
+use crate::error::{IncompleteAttachments, TorrentAccess};
 use crate::fs::torrent::is_torrent_file;
 use crate::fs::torrent_metainfo::TorrentMetainfo;
 use crate::models::{MetadataAttribute, ScrapedItem, TorrentCard, TORRENT_UNAVAILABLE_NOTICE};
@@ -250,11 +250,7 @@ pub(crate) async fn download(
             .torrent_card(page_id)?
             .has_downloaded_torrent(base_dir)
     {
-        failures.push((
-            "Torrent file".into(),
-            "The source did not provide a torrent link. Retry when torrent downloads are available."
-                .into(),
-        ));
+        failures.push(("Torrent file".into(), missing_torrent(page).into()));
     }
     if !failures.is_empty() {
         return Err(IncompleteAttachments { failures }.into());
@@ -269,13 +265,25 @@ pub(super) async fn download_torrent_file(
     database: &Database,
     base_dir: &Path,
 ) -> AppResult<()> {
-    let result = match page.attributes.iter().find(|attribute| {
-        attribute.kind == "attachment" && is_torrent_file(&attribute.label)
-    }) {
-        Some(attribute) => save_attachment(
-            page, page_id, attribute, scraper, database, base_dir, &FileDownloadStore::new(), true,
-        ).await,
-        None => Err("The source did not provide a .torrent link. Check your access or retry when the file is available.".into()),
+    let result = match page
+        .attributes
+        .iter()
+        .find(|attribute| attribute.kind == "attachment" && is_torrent_file(&attribute.label))
+    {
+        Some(attribute) => {
+            save_attachment(
+                page,
+                page_id,
+                attribute,
+                scraper,
+                database,
+                base_dir,
+                &FileDownloadStore::new(),
+                true,
+            )
+            .await
+        }
+        None => Err(missing_torrent(page).into()),
     };
     result.map_err(|error| {
         IncompleteAttachments {
@@ -283,6 +291,59 @@ pub(super) async fn download_torrent_file(
         }
         .into()
     })
+}
+
+fn missing_torrent(page: &ScrapedItem) -> TorrentAccess {
+    match page
+        .attributes
+        .iter()
+        .find(|attribute| attribute.kind == "torrent_access_status")
+        .map(|attribute| attribute.value.as_str())
+    {
+        Some("authorization") => TorrentAccess::Authorization,
+        Some("rate_limit") => TorrentAccess::RateLimit,
+        _ => TorrentAccess::Unavailable,
+    }
+}
+
+fn torrent_web_response(bytes: &[u8], content_type: &str) -> Option<TorrentAccess> {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let prefix = &bytes[..bytes.len().min(256 * 1024)];
+    if bytes.is_empty() {
+        return Some(TorrentAccess::Unavailable);
+    }
+    if !matches!(mime.as_str(), "text/html" | "application/xhtml+xml")
+        && prefix
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'<')
+    {
+        return None;
+    }
+    let body = crate::http::decode_text_body(prefix.to_vec(), Some(content_type));
+    let document = scraper::Html::parse_document(&body);
+    let login =
+        scraper::Selector::parse("form input[type='password'], form input[name*='captcha']")
+            .unwrap();
+    if document.select(&login).next().is_some() {
+        return Some(TorrentAccess::Authorization);
+    }
+    let throttled = scraper::Selector::parse(
+        "meta[http-equiv='retry-after' i], [data-download-error='rate_limited']",
+    )
+    .unwrap();
+    let status = if document.select(&throttled).next().is_some() {
+        TorrentAccess::RateLimit
+    } else {
+        TorrentAccess::Unavailable
+    };
+    Some(status)
 }
 
 async fn save_attachment(
@@ -321,7 +382,11 @@ async fn save_attachment(
         tokio::fs::read(&path).await?
     } else {
         let data = scraper.fetch_attachment(url).await?;
-        if data.bytes.is_empty()
+        if is_torrent_file(&attribute.label) {
+            if let Some(access) = torrent_web_response(&data.bytes, &data.content_type) {
+                return Err(access.into());
+            }
+        } else if data.bytes.is_empty()
             || data
                 .content_type
                 .to_ascii_lowercase()
@@ -403,6 +468,34 @@ async fn save_magnet(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn torrent_retry_classifies_login_rate_limit_and_empty_responses() {
+        use crate::models::QueueFailureKind;
+        use crate::services::url_queue::download_failure_kind;
+        for (body, kind) in [
+            (
+                br#"<form><input type="password"></form>"#.as_slice(),
+                QueueFailureKind::Authorization,
+            ),
+            (
+                br#"<meta http-equiv="Retry-After" content="30">"#.as_slice(),
+                QueueFailureKind::RateLimit,
+            ),
+            (b"", QueueFailureKind::Attachment),
+        ] {
+            let access = torrent_web_response(body, "text/html; charset=UTF-8").unwrap();
+            let failure = IncompleteAttachments {
+                failures: vec![("Torrent file".into(), access.into())],
+            };
+            assert_eq!(download_failure_kind(&failure), kind);
+        }
+        assert!(torrent_web_response(
+            b"d4:infod6:lengthi1e4:name4:demoee",
+            "application/x-bittorrent"
+        )
+        .is_none());
+    }
+
     #[test]
     fn rejects_html_truncation_duplicate_info_and_excessive_nesting() {
         for input in [

@@ -13,6 +13,8 @@ without rebuilding the application. See [extension architecture and UML](docs/EX
 - SQLite metadata and full text search
 - [Knife catalog profile and legacy archive import preview](docs/knife-profile.md)
 - Filters by source, tag, actor, category, and studio
+- One rating per gallery or torrent release, with rating order and a minimum score in the search bar
+- Manual torrent download marks and resumable [metadata refresh from saved pages](docs/TORRENT_LIBRARY.md#refresh-metadata-from-saved-pages)
 - Local thumbnails and an image preview viewer
 - Structured download folders
 - Import and export tools, plus a read-only SQL workspace
@@ -43,17 +45,20 @@ listings, lazy API pagination, six distinct PNG downloads, SQLite and thumbnails
 Disabled, missing, corrupt and incompatible packages are also checked.
 
 The `Demo Pages` workflow publishes `demo-site` to GitHub Pages after changes on
-`main`. The `CI` workflow runs unit and integration tests, builds the release
-executable, and stores it as a workflow artifact.
+`main`. The `CI` workflow runs unit and integration tests and checks the
+Windows distribution after uploading and extracting it.
 
 ## Build and run
 
 Install the stable Rust toolchain, then run:
 
 ```powershell
-cargo build --release
+cargo build --locked --release --bins
 .\target\release\archive-sift.exe
 ```
+
+See the [0.3.0 release notes](docs/releases/0.3.0/NOTES.md) for the distribution
+contents, upgrade instructions and recovery steps.
 
 The application icon is embedded in the executable and native windows. Editable
 artwork, export instructions and the Linux desktop entry are in
@@ -95,7 +100,8 @@ images; image-specific credits match that image and its parent torrent card.
 
 Image search probes a bounded set of full-text matches before loading results:
 empty and selective queries avoid scanning the whole archive, while common terms
-keep the ordered pagination plan. Creator completion waits 180 ms after typing
+keep the ordered pagination plan. Searches treat literal `%` and `_` as
+ordinary characters. Creator completion waits 180 ms after typing
 and caches the folded name catalog, refreshing it when SQLite reports a commit.
 Background metadata requests are merged, bounded and cancelled when the search
 changes. Responses match both the source page and image, preserving shared images.
@@ -103,10 +109,10 @@ If the general background queue is full, the UI reports a retryable error instea
 of waiting for space in the queue.
 
 **Settings → Agent access · MCP** grants agents access to the running application.
-Access is off on every launch; queue changes and downloads require a separate
-grant. The installed `archive-sift-mcp` stdio adapter uses a session token and does
-not start another application or downloader. See [connection instructions and
-permissions](docs/AGENT_CONTROL.md).
+Enable queue changes and downloads or rating and download-mark edits separately
+after granting read access. The bundled `archive-sift-mcp` stdio adapter attaches
+to the current application using a session token. See [connection instructions
+and permissions](docs/AGENT_CONTROL.md).
 
 Open **Settings → Storage** to select the download folder, open an existing
 SQLite library or create a new one, and optionally choose a separate thumbnail

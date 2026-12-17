@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use eframe::egui;
@@ -25,6 +26,7 @@ use crate::models::{
     SearchImageResult, SearchPageSummary, SearchQuery, SearchResultPage, TorrentFacet,
     TorrentImage, UrlQueueDecision, UrlQueueOutcome, UrlQueueReport,
 };
+use crate::scraper::extensions::{manager::ExtensionManager, settings::SettingsCatalog};
 use crate::scraper::ScraperRegistry;
 use crate::ui::{truncate, QueueProgress, SearchRefresh, UiCommand, UiLog};
 
@@ -38,6 +40,11 @@ const QUEUE_RANGE_OVERSCAN: usize = 16;
 const VIEWER_IMAGE_CROSSFADE_DURATION: std::time::Duration = std::time::Duration::from_millis(220);
 const FULL_ORIGINAL_ZOOM_THRESHOLD: f32 = 2.0;
 pub(super) const SEARCH_PAGE_SIZE: usize = 120;
+
+fn next_credit_suggestion_generation() -> u64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
+    GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 // ── Tabs ──────────────────────────────────────────────────────────────────────
 
@@ -212,6 +219,7 @@ pub struct AppWindow {
     failure_feedback: Option<String>,
     raw_settings: Option<super::raw_settings::RawSettingsEditor>,
     account_settings: Option<AccountSettingsEditor>,
+    pub(super) extensions: ExtensionManager,
     extensions_manager: super::extensions_manager::ExtensionsManagerUi,
     search_form: SearchForm,
     applied_search: SearchQuery,
@@ -219,6 +227,7 @@ pub struct AppWindow {
     library_profiles: Vec<String>,
     pub(super) download_status: DownloadStatus,
     search_refresh_pending: bool,
+    search_refresh_first_page: bool,
     search_filters_open: bool,
     search_detail_open: bool,
     torrent_mode: bool,
@@ -238,6 +247,7 @@ pub struct AppWindow {
     // Search-filter suggestions
     tag_suggestions: Vec<String>,
     actor_suggestions: Vec<String>,
+    pub(super) credit_suggestion_generation: u64,
     category_suggestions: Vec<String>,
     studio_suggestions: Vec<String>,
     pub(super) knife_filter_options: KnifeFilterOptions,
@@ -350,6 +360,7 @@ impl AppWindow {
         config: AppConfig,
         log: UiLog,
         live_presets: Arc<RwLock<LivePresets>>,
+        extensions: ExtensionManager,
     ) -> Self {
         let thumb_dir = config.thumb_dir();
         let storage_settings = StorageSettingsEditor::new(&config);
@@ -380,6 +391,7 @@ impl AppWindow {
             failure_feedback: None,
             raw_settings: None,
             account_settings: None,
+            extensions,
             extensions_manager: Default::default(),
             search_form: SearchForm::default(),
             applied_search: SearchQuery::default(),
@@ -387,6 +399,7 @@ impl AppWindow {
             library_profiles: Vec::new(),
             download_status: DownloadStatus::default(),
             search_refresh_pending: false,
+            search_refresh_first_page: false,
             search_filters_open: false,
             search_detail_open: false,
             torrent_mode: false,
@@ -401,6 +414,7 @@ impl AppWindow {
             selected_image_ids: HashSet::new(),
             tag_suggestions: Vec::new(),
             actor_suggestions: Vec::new(),
+            credit_suggestion_generation: next_credit_suggestion_generation(),
             category_suggestions: Vec::new(),
             studio_suggestions: Vec::new(),
             knife_filter_options: KnifeFilterOptions::default(),
@@ -477,7 +491,7 @@ impl AppWindow {
     pub(super) fn review_extension(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
         self.active_tab = Tab::Extensions;
         self.extensions_manager
-            .preview(ctx, path, &self.config, false);
+            .preview(ctx, &self.extensions, path, &self.config, false);
     }
 
     /// Returns the appropriate refresh mode for the current search state.
@@ -796,11 +810,25 @@ impl AppWindow {
         if std::mem::take(&mut self.extensions_manager.changed) {
             self.account_settings = None;
             if let Some(editor) = &mut self.raw_settings {
-                editor.refresh_catalog();
+                editor.refresh_catalog(SettingsCatalog::discover(self.extensions.root()));
             }
         }
         if self.torrent_library.poll() {
             self.torrent_card_saved();
+        }
+        if self
+            .torrent_library
+            .poll_metadata(ctx, &self.config, self.extensions.provider())
+        {
+            self.search_seq = self.search_seq.wrapping_add(1);
+            self.running = false;
+            self.set_search_results(Vec::new());
+            self.credit_suggestion_generation = next_credit_suggestion_generation();
+            self.actor_suggestions.clear();
+            self.edit_actor_suggestions.clear();
+            self.last_actor_query.clear();
+            self.last_edit_actor_query.clear();
+            self.search_form.creators.invalidate_suggestions();
         }
         if let Some(error) = self.torrent_library.startup_error.take() {
             self.log
@@ -900,7 +928,7 @@ impl AppWindow {
         self.extensions_manager.invalidate();
         self.account_settings = None;
         if let Some(editor) = &mut self.raw_settings {
-            editor.refresh_catalog();
+            editor.refresh_catalog(SettingsCatalog::discover(self.extensions.root()));
         }
     }
 
@@ -960,10 +988,18 @@ impl AppWindow {
     }
 
     pub(super) fn apply_storage_config(&mut self, config: AppConfig) {
-        let mut replacement = Self::new(config, self.log.clone(), Arc::clone(&self.live_presets));
+        let mut replacement = Self::new(
+            config,
+            self.log.clone(),
+            Arc::clone(&self.live_presets),
+            self.extensions.clone(),
+        );
         replacement.settings_page = self.settings_page;
         if self.settings_page == SettingsPage::Advanced {
-            let mut editor = super::raw_settings::RawSettingsEditor::installed(&replacement.config);
+            let mut editor = super::raw_settings::RawSettingsEditor::new(
+                &replacement.config,
+                SettingsCatalog::discover(replacement.extensions.root()),
+            );
             editor.status = Some("Full configuration saved and applied.".into());
             replacement.raw_settings = Some(editor);
         }
@@ -1013,7 +1049,12 @@ impl AppWindow {
                     SettingsPage::Integrations => self.peerlume.settings(ui, &self.config, busy),
                     SettingsPage::Accounts => self
                         .account_settings
-                        .get_or_insert_with(|| AccountSettingsEditor::installed(&self.config))
+                        .get_or_insert_with(|| {
+                            AccountSettingsEditor::installed(
+                                &self.config,
+                                &self.extensions.snapshot(),
+                            )
+                        })
                         .render(ui, applying)
                         .map(UiCommand::Account),
                     SettingsPage::Appearance => {
@@ -1059,7 +1100,10 @@ impl AppWindow {
                     SettingsPage::Advanced => {
                         ui.heading("Settings · JSON");
                         let editor = self.raw_settings.get_or_insert_with(|| {
-                            super::raw_settings::RawSettingsEditor::installed(&self.config)
+                            super::raw_settings::RawSettingsEditor::new(
+                                &self.config,
+                                SettingsCatalog::discover(self.extensions.root()),
+                            )
                         });
                         if entered || previous_page != SettingsPage::Advanced {
                             editor.refresh_pristine_draft(&self.config);
@@ -1096,19 +1140,23 @@ impl AppWindow {
                 .raw_settings
                 .as_ref()
                 .is_some_and(|editor| editor.busy());
-        let editor = self
-            .raw_settings
-            .get_or_insert_with(|| super::raw_settings::RawSettingsEditor::installed(&self.config));
+        let editor = self.raw_settings.get_or_insert_with(|| {
+            super::raw_settings::RawSettingsEditor::new(
+                &self.config,
+                SettingsCatalog::discover(self.extensions.root()),
+            )
+        });
         egui::ScrollArea::vertical()
             .id_salt("extensions_page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if let Some(command) =
-                    self.extensions_manager
-                        .render(ui, &self.config, blocked, |ui, id, busy| {
-                            editor.render_plugin_credentials(ui, id, busy)
-                        })
-                {
+                if let Some(command) = self.extensions_manager.render(
+                    ui,
+                    &self.extensions,
+                    &self.config,
+                    blocked,
+                    |ui, id, busy| editor.render_plugin_credentials(ui, id, busy),
+                ) {
                     self.pending_command = Some(command);
                 }
             });
@@ -1313,7 +1361,11 @@ impl AppWindow {
             ui.weak("Importing URLs…");
         }
         if !self.config.parse_additional_links
-            && looks_like_additional_link_source(&self.config.source_url)
+            && self
+                .extensions
+                .snapshot()
+                .classify_url(self.config.source_url.trim())
+                == PageKind::Listing
         {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -1560,6 +1612,45 @@ impl AppWindow {
             && self.applied_search.rating != RatingOptions::default()
         {
             self.search_refresh_pending = true;
+        }
+    }
+
+    pub(super) fn apply_agent_library_changes(
+        &mut self,
+        changes: crate::agent_control::LibraryChanges,
+        interrupted_search: bool,
+    ) {
+        let ratings_changed = changes.overflowed || !changes.ratings.is_empty();
+        for (page_id, rating) in changes.ratings {
+            self.apply_page_rating(page_id, rating);
+        }
+        for (page_id, downloaded) in changes.download_marks {
+            self.torrent_library
+                .apply_torrent_downloaded(page_id, downloaded);
+        }
+        self.torrent_library
+            .invalidate_agent_edits(changes.overflowed);
+        if ratings_changed {
+            self.search_seq = self.search_seq.wrapping_add(1);
+            if interrupted_search {
+                self.running = false;
+            }
+            let rating_affects_results = !self.date_browse_active
+                && !self.recent_pages_active
+                && self.applied_search.rating != RatingOptions::default();
+            self.search_refresh_pending |= interrupted_search
+                || rating_affects_results
+                || self.date_browse_loading
+                || ((changes.overflowed || self.running) && !self.search_results.is_empty());
+            self.search_refresh_first_page |= self.search_refresh_pending;
+        }
+    }
+
+    pub(super) fn take_search_refresh_limit(&mut self) -> usize {
+        if std::mem::take(&mut self.search_refresh_first_page) {
+            SEARCH_PAGE_SIZE
+        } else {
+            self.search_result_limit()
         }
     }
 
@@ -2129,6 +2220,7 @@ impl AppWindow {
                 self.library_sites.as_deref().unwrap_or_default(),
                 &mut self.download_status,
                 !self.running,
+                self.extensions.provider(),
             );
             return;
         }
@@ -3029,7 +3121,7 @@ impl AppWindow {
 
     fn render_image_search_controls(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_width();
-        let registry = ScraperRegistry::with_all_scrapers();
+        let registry = self.extensions.snapshot();
         self.sync_extension_filters(&registry);
         let draft = self.draft_image_query();
         let count = image_filter_count(&draft);
@@ -5164,12 +5256,15 @@ mod tests {
     use super::*;
     use crate::models::{MetadataAttribute, SearchPageSummary, UrlQueueOutcome};
 
-    fn test_window() -> AppWindow {
-        AppWindow::new(
+    fn test_window() -> (AppWindow, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let window = AppWindow::new(
             AppConfig::default(),
             UiLog::default(),
             Arc::new(RwLock::new(LivePresets::default())),
-        )
+            super::super::test_extensions(root.path(), ScraperRegistry::with_public_scrapers()),
+        );
+        (window, root)
     }
 
     #[test]
@@ -5193,7 +5288,7 @@ mod tests {
         };
 
         for zoom in [100, 150] {
-            let mut window = test_window();
+            let (mut window, _root) = test_window();
             window.config.appearance.zoom_percent = zoom;
             let size = egui::vec2(800.0, 600.0) * (100.0 / f32::from(zoom));
             let ctx = egui::Context::default();
@@ -5242,7 +5337,7 @@ mod tests {
         use crate::models::QueueSnapshot;
         use crate::ui::ConsoleUi;
 
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         window.config.appearance.zoom_percent = 150;
         let ctx = egui::Context::default();
         let render = |window: &mut AppWindow| {
@@ -5311,7 +5406,7 @@ mod tests {
     fn knife_search_renders_controls_and_rejects_reversed_ranges() {
         use crate::models::{BladeRange, KnifeKind};
 
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         window.search_form.catalog_profile = "knife".into();
         window.knife_filter_options = KnifeFilterOptions {
             brands: vec!["Example Forge".into()],
@@ -5381,7 +5476,7 @@ mod tests {
 
     #[test]
     fn date_browse_passes_selected_site_to_group_and_image_queries() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         window.search_form.site_key = "source-a".into();
         window.request_date_group(DateBrowseDirection::Initial);
         let seq = window.search_seq;
@@ -5418,7 +5513,7 @@ mod tests {
 
     #[test]
     fn date_browse_site_changes_restart_navigation_and_ignore_stale_results() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         window.search_form.site_key = "source-a".into();
         window.request_date_group(DateBrowseDirection::Initial);
         let old_seq = window.search_seq;
@@ -5504,7 +5599,7 @@ mod tests {
 
     #[test]
     fn description_viewport_renders_complete_heading_and_text_with_copy_actions() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         let title = "[Example Network] A complete page heading with all its original metadata [2025, Documentary, 1080p]".to_string();
         let text = format!(
             "First paragraph.\n\n{}Final paragraph marker.",
@@ -5552,7 +5647,7 @@ mod tests {
 
     #[test]
     fn every_native_child_window_receives_the_application_icon() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         window.set_search_results(vec![search_result(1, Vec::new())]);
         window.viewer_open = Some(0);
         window.description_popup = Some(DescriptionPopup {
@@ -5644,6 +5739,7 @@ mod tests {
             config.clone(),
             UiLog::default(),
             Arc::new(RwLock::new(LivePresets::default())),
+            super::super::test_extensions(root.path(), ScraperRegistry::with_public_scrapers()),
         );
         window.set_search_results(vec![search_result(99, vec![])]);
         window.torrent_library.open_card(&ctx, &config, page_id);
@@ -5766,7 +5862,7 @@ mod tests {
 
     #[test]
     fn storage_settings_rebind_thumbnail_paths_and_clear_old_library_views() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         window.sql_query = "SELECT COUNT(*) FROM images".to_string();
         window.set_search_results(vec![search_result(7, Vec::new())]);
         window.viewer_open = Some(0);
@@ -5790,7 +5886,7 @@ mod tests {
 
     #[test]
     fn extensions_tab_renders_in_a_headless_egui_frame() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         let context = egui::Context::default();
         let output = context.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| window.render_extensions_tab(ui));
@@ -5922,11 +6018,7 @@ mod tests {
 
     #[test]
     fn metadata_responses_preserve_shared_image_pages_and_ignore_old_searches() {
-        let mut window = AppWindow::new(
-            AppConfig::default(),
-            UiLog::default(),
-            Arc::new(RwLock::new(LivePresets::default())),
-        );
+        let (mut window, _root) = test_window();
         let first = search_result(7, Vec::new());
         let mut second = first.clone();
         Arc::make_mut(&mut second.page).page_id = 2;
@@ -6015,7 +6107,7 @@ mod tests {
 
     #[test]
     fn torrent_updates_invalidate_inflight_image_queries_and_obsolete_paths() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         window.set_search_results(vec![search_result(1, Vec::new())]);
         window.viewer_open = Some(0);
         window.search_seq = 7;
@@ -6142,7 +6234,7 @@ mod tests {
 
     #[test]
     fn paged_search_appends_without_discarding_prior_cards() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         window.set_search_page(
             SearchResultPage {
                 items: vec![search_result(1, Vec::new())],
@@ -6177,7 +6269,7 @@ mod tests {
 
     #[test]
     fn uniquely_owned_search_page_reuses_its_buffer_for_append_patch_and_delete() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         window.set_search_page(
             SearchResultPage {
                 items: vec![search_result(1, Vec::new())],
@@ -6206,7 +6298,7 @@ mod tests {
 
     #[test]
     fn filtered_mutation_refresh_replaces_the_pagination_cursor() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         let stale_cursor = SearchCursor {
             scraped_at: "2025-01-01".to_string(),
             page_id: 1,
@@ -6241,7 +6333,7 @@ mod tests {
 
     #[test]
     fn hydration_and_deletion_patch_only_targeted_cards() {
-        let mut window = test_window();
+        let (mut window, _root) = test_window();
         window.set_search_page(
             SearchResultPage {
                 items: vec![search_result(1, Vec::new()), search_result(2, Vec::new())],
@@ -6665,11 +6757,6 @@ fn should_open_preview(mode: PreviewOpenMode, response: &egui::Response) -> bool
         PreviewOpenMode::SingleClick => response.clicked(),
         PreviewOpenMode::DoubleClick => response.double_clicked(),
     }
-}
-
-fn looks_like_additional_link_source(url: &str) -> bool {
-    let registry = ScraperRegistry::with_all_scrapers();
-    registry.classify_url(url.trim()) == PageKind::Listing
 }
 
 fn resolve_preview_path(base_dir: &str, stored: &str) -> std::path::PathBuf {

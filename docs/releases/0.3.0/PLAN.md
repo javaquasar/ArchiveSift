@@ -2,10 +2,10 @@
 
 | Item | Value |
 | --- | --- |
-| Stage | Planned |
+| Stage | In progress |
 | Target | **0.3.0 proposed** for the desktop host and its MCP adapter |
 | Source baseline | Host 0.2.0 at `175047092b8f9a62a3963a87d34de3cc2383a059` |
-| First task | T1, isolate tests and record the baseline |
+| Next task | R1, verify and package the release candidate |
 | Companion documents | [Verification runbook](VERIFICATION.md) · [Release index](../README.md) · [Contributing](../../../CONTRIBUTING.md) |
 
 ## What should change for users
@@ -38,16 +38,16 @@ symbols marked **new** describe work to create.
 
 | Done | ID | Change | Depends on | Verification |
 | --- | --- | --- | --- | --- |
-| [ ] | [T1](#t1) | Isolate UI and queue tests | Baseline | [T1](VERIFICATION.md#t1) |
-| [ ] | [S1](#s1) | Establish the search reference and fix literal queries | T1 | [S1](VERIFICATION.md#s1) |
-| [ ] | [S2](#s2) | Optimize torrent selection and actor filters | S1 | [S2](VERIFICATION.md#s2) |
-| [ ] | [D1](#d1) | Avoid repeated legacy discovery at startup | T1 | [D1](VERIFICATION.md#d1) |
-| [ ] | [M1](#m1) | Replay archived pages through the installed parser | T1 | [M1](VERIFICATION.md#m1) |
-| [ ] | [M2](#m2) | Persist previews and apply missing fields safely | M1, D1, S2 | [M2](VERIFICATION.md#m2) |
-| [ ] | [M3](#m3) | Add review, progress, stop and resume to the UI | M2, S2 | [M3](VERIFICATION.md#m3) |
-| [ ] | [A1](#a1) | Share the Rust search and edit operations | S2 | [A1](VERIFICATION.md#a1) |
-| [ ] | [A2](#a2) | Expose search filters and results through MCP | A1 | [A2](VERIFICATION.md#a2) |
-| [ ] | [A3](#a3) | Add two opt-in MCP edits and refresh open views | A2, M3 | [A3](VERIFICATION.md#a3) |
+| [x] | [T1](#t1) | Isolate UI and queue tests | Baseline | [T1](VERIFICATION.md#t1) |
+| [x] | [S1](#s1) | Establish the search reference and fix literal queries | T1 | [S1](VERIFICATION.md#s1) |
+| [x] | [S2](#s2) | Optimize torrent selection and actor filters | S1 | [S2](VERIFICATION.md#s2) |
+| [x] | [D1](#d1) | Avoid repeated legacy discovery at startup | T1 | [D1](VERIFICATION.md#d1) |
+| [x] | [M1](#m1) | Replay archived pages through the installed parser | T1 | [M1](VERIFICATION.md#m1) |
+| [x] | [M2](#m2) | Persist previews and apply missing fields safely | M1, D1, S2 | [M2](VERIFICATION.md#m2) |
+| [x] | [M3](#m3) | Add review, progress, stop and resume to the UI | M2, S2 | [M3](VERIFICATION.md#m3) |
+| [x] | [A1](#a1) | Share the Rust search and edit operations | S2 | [A1](VERIFICATION.md#a1) |
+| [x] | [A2](#a2) | Expose search filters and results through MCP | A1 | [A2](VERIFICATION.md#a2) |
+| [x] | [A3](#a3) | Add two opt-in MCP edits and refresh open views | A2, M3 | [A3](VERIFICATION.md#a3) |
 | [ ] | [R1](#r1) | Verify, document and package the candidate | All above | [R1](VERIFICATION.md#r1) |
 
 For each row, reproduce the old behavior, add the targeted test, make the
@@ -107,9 +107,10 @@ test results. An explicit discovery test still exercises a genuine packaged pars
 3. Add **new** `examples/search_benchmark.rs` and a small shared synthetic
    fixture builder usable from tests and the example. Follow the output pattern
    of [extension_benchmark.rs](../../../examples/extension_benchmark.rs).
-   Emit machine-readable timing and correctness data. Define the baseline
-   commit after adding this harness and before S2. Use the same harness on
-   both sides of the comparison.
+   Emit machine-readable timing and correctness data. Use the opt-in
+   `search-benchmark` feature for the selection and query-plan hooks.
+   Define the baseline commit after adding this harness and before S2. Use
+   the same fixture, workloads and JSON fields on both sides of the comparison.
 
 **Done when** the reference covers totals, page order, shared images and literal
 queries. A fresh checkout can reproduce the [benchmark](VERIFICATION.md#benchmark)
@@ -119,10 +120,10 @@ using generated data alone.
 
 ### Reduce repeated work in torrent search
 
-**Current path.** [Database::torrent_search_ids](../../../src/db/torrents.rs)
-runs the same filter once for `COUNT(*)` and again for the 40 ordered IDs.
-The actor predicate runs a correlated attribute lookup per card. Both full
-cards and summaries depend on this selection.
+**S1 baseline.** Torrent search ran the same filter for `COUNT(*)` and for the
+40 ordered IDs. The actor predicate ran an attribute lookup per card. Both
+card queries shared this selection. The new SQL lives in
+[torrents/search.rs](../../../src/db/torrents/search.rs).
 
 1. Keep `with_torrent_search` as the builder for bound filters, root-aware
    attachment checks and cancellation. Extract the page-selection SQL into
@@ -161,10 +162,10 @@ single-pass improvement.
 
 ### Run legacy torrent discovery only when needed
 
-In [torrents::initialize](../../../src/db/torrents.rs) the expensive legacy
-`INSERT OR IGNORE ... SELECT` runs before the migration marker is written on
-each process's first initialization of a library. The process cache in
-[db/mod.rs](../../../src/db/mod.rs) only helps later calls in that process.
+Before D1, [torrents::initialize](../../../src/db/torrents.rs) scanned for
+legacy cards on each process's first initialization of a library. The
+process cache in [db/mod.rs](../../../src/db/mod.rs) covered later calls
+from the same process.
 
 1. Separate table, column and index checks from historical data discovery.
    Remember whether `torrent_cards` existed before `CREATE TABLE IF NOT EXISTS`.
@@ -191,18 +192,17 @@ the historical scan.
 and an enabled Wasm content route for the same site. The preview reads local
 data only. It must work without a configured download destination.
 
-1. Add **new** `src/services/metadata_refresh.rs` and export the service from
-   [services/mod.rs](../../../src/services/mod.rs). Use
+1. Use [the metadata refresh service](../../../src/services/metadata_refresh.rs),
+   exported from [services/mod.rs](../../../src/services/mod.rs). Use
    [RegistryProvider::for_job](../../../src/scraper/mod.rs) to obtain the
    active registry and its effective settings together. Resolve each stored URL,
    check the content route and site, and capture the parser ID, version,
    module digest and a fingerprint of relevant non-secret settings. Use an
    installed registry snapshot throughout one preview.
-2. Add a dedicated replay entry point in [scraper/extensions/mod.rs](../../../src/scraper/extensions/mod.rs).
-   If a new `ContentScraper` method is needed, give it a default unsupported
-   result so existing adapters compile. Reuse the host's configured-state,
-   action-size, step, timeout and Wasm resource checks. Keep the v1 WIT and
-   JSON request shapes. The service must not load a second copy of the binary.
+2. The [archive replay capability](../../../src/scraper/extensions/archived_page.rs)
+   borrows the active component. Other adapters use the default unsupported
+   result. Replay uses the configured state, action-size, step, timeout and
+   Wasm limits with the existing v1 WIT and JSON request shapes.
 3. Accept archived HTML only for the matching initial page GET. Deliver it as
    the content response with the stored URL, preserving the parser continuation.
    Check the stored size before loading a large body and enforce the manifest
@@ -480,9 +480,14 @@ date in the [index](../README.md) and notes.
 
 ## Handoff
 
-- **Last verified implementation commit** — pending. The recorded base is a
-  reference for planning. All implementation rows are open.
-- **Start here** — run `git status --short --branch` and the
-  [baseline commands](VERIFICATION.md#baseline), then implement T1.
+- **Last verification** — A3 passed the stdio and headless desktop checks in
+  the Windows working tree based on `8bdcfebd2fe846fec45286159d23a579f5f9480a`.
+  The independent edit grant passed all four permission combinations. Committed
+  ratings and download marks refreshed the active library. See the
+  [A3 verification](VERIFICATION.md#a3-local-verification).
+- **Next task** — start [R1](#r1) with the release candidate version, verification
+  and packaging. Publication follows the candidate checks.
+- **M3 follow-up** — the native desktop smoke remains pending. See the
+  [M3 verification](VERIFICATION.md#m3-local-verification).
 - **Scope decisions to record** — final host version, chosen S2 query paths
   and any deferred work with the reason and next milestone.

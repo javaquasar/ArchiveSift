@@ -473,7 +473,20 @@ pub fn settings_state_with_image_origins(
     state: Option<String>,
     origins: &[String],
 ) -> Result<String, String> {
+    settings_state_with_host_features(settings, state, origins, &[])
+}
+
+/// Optional host capabilities over the same WIT 1.0 envelope.
+pub fn settings_state_with_host_features(
+    settings: &Value,
+    state: Option<String>,
+    origins: &[String],
+    features: &[&str],
+) -> Result<String, String> {
     let mut envelope = serde_json::json!({"$archivesift":1,"settings":settings,"state":state});
+    if !features.is_empty() {
+        envelope["host_features"] = serde_json::json!(features);
+    }
     if !origins.is_empty() {
         envelope["image_origins"] = serde_json::json!(origins);
     }

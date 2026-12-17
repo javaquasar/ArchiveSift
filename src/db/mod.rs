@@ -1,11 +1,16 @@
 mod creators;
 mod extension_search;
+mod metadata_refresh;
+pub(crate) use metadata_refresh::{ArchivedTorrentCapture, ArchivedTorrentRoute};
 pub(crate) mod image_access;
 mod knife;
 pub(crate) use knife::KnifeFilterOptions;
 mod search_numbers;
 pub(crate) use search_numbers::NumberField;
 mod torrents;
+#[cfg(feature = "search-benchmark")]
+#[doc(hidden)]
+pub use torrents::benchmark as search_benchmark;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -272,6 +277,20 @@ struct DatabaseRuntime {
     creator_catalog: Mutex<creators::CatalogCache>,
     number_backfills: Mutex<HashSet<NumberField>>,
     torrent_presence: Arc<Mutex<torrents::TorrentPresence>>,
+}
+
+impl DatabaseRuntime {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            content_locks: Mutex::new(HashMap::new()),
+            readers: Arc::new(ReadConnectionPool::new(path.clone(), READ_POOL_SIZE)),
+            path,
+            writer: Mutex::new(None),
+            creator_catalog: Mutex::new(creators::CatalogCache::default()),
+            number_backfills: Mutex::new(HashSet::new()),
+            torrent_presence: Arc::default(),
+        }
+    }
 }
 
 struct ReadConnectionPool {
@@ -544,15 +563,7 @@ impl Database {
                     };
                     runtimes.remove(&inactive_path);
                 }
-                let runtime = Arc::new(DatabaseRuntime {
-                    content_locks: Mutex::new(HashMap::new()),
-                    path: path.clone(),
-                    readers: Arc::new(ReadConnectionPool::new(path.clone(), READ_POOL_SIZE)),
-                    writer: Mutex::new(None),
-                    creator_catalog: Mutex::new(creators::CatalogCache::default()),
-                    number_backfills: Mutex::new(HashSet::new()),
-                    torrent_presence: Arc::default(),
-                });
+                let runtime = Arc::new(DatabaseRuntime::new(path.clone()));
                 runtimes.insert(path.clone(), Arc::clone(&runtime));
                 runtime
             }
@@ -928,6 +939,7 @@ impl Database {
         }
 
         torrents::initialize(&mut connection)?;
+        metadata_refresh::initialize(&mut connection)?;
         knife::initialize(&connection)?;
         search_numbers::initialize(&connection)?;
         image_access::initialize(&connection)?;
@@ -944,8 +956,10 @@ impl Database {
         filename: &str,
         local_file_path: &str,
     ) -> AppResult<()> {
-        let connection = self.writer_connection()?;
-        Self::write_page_attachment(&connection, page_id, source_url, filename, local_file_path)?;
+        let mut connection = self.writer_connection()?;
+        let tx = connection.transaction()?;
+        Self::write_page_attachment(&tx, page_id, source_url, filename, local_file_path)?;
+        tx.commit()?;
         self.invalidate_torrent_presence(local_file_path);
         Ok(())
     }
@@ -989,17 +1003,17 @@ impl Database {
     }
 
     fn write_page_attachment(
-        connection: &Connection,
+        tx: &Transaction<'_>,
         page_id: i64,
         source_url: &str,
         filename: &str,
         local_file_path: &str,
     ) -> AppResult<()> {
-        connection.execute(
+        tx.execute(
             "INSERT INTO page_attachments(page_id,source_url,filename,local_file_path) VALUES(?1,?2,?3,?4) ON CONFLICT(page_id,source_url) DO UPDATE SET filename=excluded.filename,local_file_path=excluded.local_file_path,downloaded_at=CURRENT_TIMESTAMP",
             params![page_id,source_url,filename,local_file_path],
         )?;
-        Ok(())
+        torrents::register_attachment_card(tx, page_id)
     }
 
     pub fn upsert_scraped_item(&self, page: &ScrapedItem) -> AppResult<PersistedItem> {
@@ -1497,7 +1511,7 @@ impl Database {
 
     pub fn set_page_rating(&self, page_id: i64, rating: Option<u8>) -> AppResult<()> {
         if rating.is_some_and(|rating| !(1..=5).contains(&rating)) {
-            return Err("A rating must be between 1 and 5 stars.".into());
+            return Err(crate::error::LibraryError::InvalidRating.into());
         }
         self.initialize()?;
         let changed = self
@@ -1511,7 +1525,7 @@ impl Database {
                 source,
             })?;
         if changed == 0 {
-            return Err("The item to rate no longer exists.".into());
+            return Err(crate::error::LibraryError::PageNotFound.into());
         }
         Ok(())
     }
@@ -1831,12 +1845,16 @@ impl Database {
         Ok(())
     }
 
+    /// Returns at most the first 500 image results.
+    /// Use [`search_images_page`](Self::search_images_page) to follow its cursor beyond that limit.
     pub fn search_images(&self, query: &SearchQuery) -> AppResult<Vec<SearchImageResult>> {
         Ok(self.search_images_page(query, None, 500)?.items)
     }
 
     /// Returns a stable keyset page. Unlike OFFSET pagination, advancing to the
     /// next page does not rescan or retain every preceding row.
+    /// The page size is clamped to 1–500. Pass the returned `next_cursor` back
+    /// with the same query to continue.
     pub fn search_images_page(
         &self,
         query: &SearchQuery,
@@ -1986,25 +2004,25 @@ impl Database {
                 sql.push_str(
                     r#"
                     AND (
-                        LOWER(source_pages.title) LIKE ?
+                        LOWER(source_pages.title) LIKE ? ESCAPE '!'
                         OR EXISTS (
                             SELECT 1
                             FROM page_attributes
                             INNER JOIN attributes ON attributes.id = page_attributes.attribute_id
                             WHERE page_attributes.page_id = source_pages.id
-                              AND attributes.normalized_value LIKE ?
+                              AND attributes.normalized_value LIKE ? ESCAPE '!'
                         )
                         OR EXISTS (
                             SELECT 1
                             FROM image_attributes
                             INNER JOIN attributes ON attributes.id = image_attributes.attribute_id
                             WHERE image_attributes.image_id = images.id
-                              AND attributes.normalized_value LIKE ?
+                              AND attributes.normalized_value LIKE ? ESCAPE '!'
                         )
                     )
                     "#,
                 );
-                let pattern = format!("%{normalized}%");
+                let pattern = like_substring_literal(&normalized);
                 params.push(pattern.clone());
                 params.push(pattern.clone());
                 params.push(pattern);
@@ -2565,7 +2583,7 @@ impl Database {
             r#"
             SELECT value
             FROM attributes
-            WHERE normalized_value LIKE ?1
+            WHERE normalized_value LIKE ?1 ESCAPE '!'
               AND kind = ?2
               AND NOT (normalized_value >= ?3 AND normalized_value < ?4)
             ORDER BY normalized_value
@@ -2575,7 +2593,7 @@ impl Database {
         let fallback_query = if normalized.chars().count() >= 3 {
             fts_literal(&normalized)
         } else {
-            format!("%{normalized}%")
+            like_substring_literal(&normalized)
         };
         let mut statement =
             connection
@@ -2697,6 +2715,19 @@ fn selective_fts_candidates(
     pairs.sort_unstable();
     pairs.dedup();
     Ok(Some(pairs))
+}
+
+fn like_substring_literal(value: &str) -> String {
+    let mut pattern = String::with_capacity(value.len() + 2);
+    pattern.push('%');
+    for character in value.chars() {
+        if matches!(character, '!' | '%' | '_') {
+            pattern.push('!');
+        }
+        pattern.push(character);
+    }
+    pattern.push('%');
+    pattern
 }
 
 fn fts_literal(value: &str) -> String {
@@ -3393,11 +3424,15 @@ fn upsert_image(transaction: &Transaction<'_>, image: &ScrapedImage) -> AppResul
         })?)
 }
 
+pub(crate) fn normalized_attribute_value(value: &str) -> String {
+    value.trim().to_ascii_lowercase()
+}
+
 fn upsert_attribute(
     transaction: &Transaction<'_>,
     attribute: &MetadataAttribute,
 ) -> AppResult<i64> {
-    let normalized_value = attribute.value.trim().to_ascii_lowercase();
+    let normalized_value = normalized_attribute_value(&attribute.value);
     let is_female: Option<i64> = attribute.is_female.map(|f| f as i64);
 
     let attribute_id = transaction

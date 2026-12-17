@@ -46,6 +46,12 @@ fn last_token(value: &str) -> String {
 }
 
 impl CreatorFilter {
+    pub(super) fn invalidate_suggestions(&mut self) {
+        self.suggestions.clear();
+        self.pending = None;
+        self.requested = None;
+    }
+
     fn schedule(&mut self, database: &str, now: Instant) {
         self.pending = Some((database.to_owned(), now + COMPLETION_DELAY));
         self.requested = None;

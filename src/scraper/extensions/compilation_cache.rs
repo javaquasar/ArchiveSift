@@ -1,19 +1,28 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 type Entry<T> = ([u8; 32], Arc<OnceLock<Result<Arc<T>, String>>>);
 
 /// A small LRU of compilation cells. Different keys compile without the map lock;
 /// concurrent requests share initialization, including errors, while the key is resident.
 pub(super) struct CompilationCache<T> {
-    entries: Mutex<VecDeque<Entry<T>>>,
+    state: Mutex<CacheState<T>>,
     capacity: usize,
+}
+
+struct CacheState<T> {
+    entries: VecDeque<Entry<T>>,
+    // Registry snapshots can retain compiled components beyond LRU eviction.
+    live: Vec<([u8; 32], Weak<T>)>,
 }
 
 impl<T> CompilationCache<T> {
     pub const fn new(capacity: usize) -> Self {
         Self {
-            entries: Mutex::new(VecDeque::new()),
+            state: Mutex::new(CacheState {
+                entries: VecDeque::new(),
+                live: Vec::new(),
+            }),
             capacity,
         }
     }
@@ -24,25 +33,39 @@ impl<T> CompilationCache<T> {
         compile: impl FnOnce() -> Result<T, String>,
     ) -> Result<Arc<T>, String> {
         let cell = {
-            let mut entries = self
-                .entries
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(index) = entries.iter().position(|(cached, _)| *cached == key) {
-                let entry = entries.remove(index).unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(index) = state.entries.iter().position(|(cached, _)| *cached == key) {
+                let entry = state.entries.remove(index).unwrap();
                 let cell = Arc::clone(&entry.1);
-                entries.push_front(entry);
+                state.entries.push_front(entry);
                 cell
             } else {
+                if let Some(artifact) = state
+                    .live
+                    .iter()
+                    .find(|(cached, _)| *cached == key)
+                    .and_then(|(_, artifact)| artifact.upgrade())
+                {
+                    return Ok(artifact);
+                }
                 let cell = Arc::new(OnceLock::new());
-                entries.push_front((key, Arc::clone(&cell)));
-                while entries.len() > self.capacity {
-                    entries.pop_back();
+                state.entries.push_front((key, Arc::clone(&cell)));
+                while state.entries.len() > self.capacity {
+                    state.entries.pop_back();
                 }
                 cell
             }
         };
-        cell.get_or_init(|| compile().map(Arc::new)).clone()
+        cell.get_or_init(|| {
+            let artifact = Arc::new(compile()?);
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state
+                .live
+                .retain(|(cached, entry)| *cached != key && entry.strong_count() > 0);
+            state.live.push((key, Arc::downgrade(&artifact)));
+            Ok(artifact)
+        })
+        .clone()
     }
 }
 
@@ -85,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn eviction_preserves_live_artifacts_and_recompiles_only_the_evicted_key() {
+    fn eviction_reuses_live_artifacts_and_recompiles_after_the_owner_releases_them() {
         let cache = CompilationCache::new(2);
         let first = cache.get_or_compile([1; 32], || Ok(1)).unwrap();
         let second = cache.get_or_compile([2; 32], || Ok(2)).unwrap();
@@ -100,10 +123,15 @@ mod tests {
             *second, 2,
             "an active Store/backend must outlive cache eviction"
         );
-        let replacement = cache.get_or_compile([2; 32], || Ok(20)).unwrap();
-        assert!(!Arc::ptr_eq(&second, &replacement));
-        assert_eq!(*replacement, 20);
-        assert_eq!(cache.entries.lock().unwrap().len(), 2);
+        assert!(Arc::ptr_eq(
+            &second,
+            &cache
+                .get_or_compile([2; 32], || panic!("recompiled a live component"))
+                .unwrap(),
+        ));
+        drop(second);
+        assert_eq!(*cache.get_or_compile([2; 32], || Ok(20)).unwrap(), 20);
+        assert_eq!(cache.state.lock().unwrap().entries.len(), 2);
     }
 
     #[test]

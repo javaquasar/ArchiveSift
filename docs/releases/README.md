@@ -6,7 +6,7 @@ to its test procedure and the evidence collected for that version.
 
 | Host version | Stage | Work | Verification |
 | --- | --- | --- | --- |
-| 0.3.0 (proposed) | Planned | [Search, metadata refresh and public APIs](0.3.0/PLAN.md) | [Test procedure and results](0.3.0/VERIFICATION.md) |
+| 0.3.0 (proposed) | In progress | [Search, metadata refresh and public APIs](0.3.0/PLAN.md) | [Test procedure and results](0.3.0/VERIFICATION.md) |
 
 ## Where files belong
 

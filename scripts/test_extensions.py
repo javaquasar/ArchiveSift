@@ -3,12 +3,13 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def cargo(*args):
-    subprocess.run(["cargo", *args], cwd=ROOT, check=True)
+def cargo(*args, env=None):
+    subprocess.run(["cargo", *args], cwd=ROOT, check=True, env=env)
 
 
 def main():
@@ -36,10 +37,12 @@ def main():
           "target/wasm32-unknown-unknown/release/archive_sift_demo_plugin.wasm",
           "target/test-plugins/demo-wasm", "https://example.test")
     if not args.prepare_only:
-        if args.wasm_demo_only:
-            cargo("test", "--locked", "--test", "wasm_demo_site")
-        else:
-            cargo("test", "--locked", "--workspace")
+        with tempfile.TemporaryDirectory(prefix="archivesift-test-plugins-") as directory:
+            env = dict(os.environ, ARCHIVESIFT_PLUGIN_DIR=directory)
+            if args.wasm_demo_only:
+                cargo("test", "--locked", "--test", "wasm_demo_site", env=env)
+            else:
+                cargo("test", "--locked", "--workspace", env=env)
 
 
 if __name__ == "__main__":

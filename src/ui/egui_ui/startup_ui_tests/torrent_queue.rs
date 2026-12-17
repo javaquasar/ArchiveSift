@@ -448,7 +448,7 @@ fn torrent_queue_keeps_a_retry_when_source_has_only_a_magnet() {
         &app,
         &server.page_url,
         QueueFailureKind::Attachment,
-        "The source did not provide a .torrent link",
+        "The source did not provide a valid torrent file",
     );
     assert_eq!(std::fs::read_dir(downloads).unwrap().count(), 0);
     assert!(db.torrent_card(page_id).unwrap().attachments.is_empty());

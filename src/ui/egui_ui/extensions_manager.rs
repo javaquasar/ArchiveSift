@@ -2,7 +2,7 @@ use crate::{
     app::AppConfig,
     scraper::extensions::{
         manager::{
-            global_manager, updates::UpdateSource, CheckReport, CheckState, LocalState,
+            updates::UpdateSource, CheckReport, CheckState, ExtensionManager, LocalState,
             PreparedPackage,
         },
         manifest::RuntimeKind,
@@ -70,16 +70,18 @@ impl ExtensionsManagerUi {
     fn start(
         &mut self,
         ctx: &egui::Context,
-        job: impl FnOnce() -> Result<Reply, String> + Send + 'static,
+        manager: &ExtensionManager,
+        job: impl FnOnce(ExtensionManager) -> Result<Reply, String> + Send + 'static,
     ) {
         if self.worker.is_some() {
             return;
         }
         let (tx, rx) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
+        let manager = manager.clone();
         self.worker = Some(rx);
         std::thread::spawn(move || {
-            let result = job();
+            let result = job(manager);
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -139,13 +141,13 @@ impl ExtensionsManagerUi {
     pub(super) fn preview(
         &mut self,
         ctx: &egui::Context,
+        manager: &ExtensionManager,
         path: PathBuf,
         config: &AppConfig,
         legacy: bool,
     ) {
         let settings = config.extension_settings.clone();
-        self.start(ctx, move || {
-            let manager = global_manager();
+        self.start(ctx, manager, move |manager| {
             let package = if legacy {
                 manager.import_legacy(&path)
             } else {
@@ -161,6 +163,7 @@ impl ExtensionsManagerUi {
     pub(super) fn render(
         &mut self,
         ui: &mut egui::Ui,
+        manager: &ExtensionManager,
         config: &AppConfig,
         blocked: bool,
         mut credentials: impl FnMut(&mut egui::Ui, &str, bool) -> Option<UiCommand>,
@@ -168,7 +171,7 @@ impl ExtensionsManagerUi {
         let mut command = None;
         ui.heading("Extensions");
         ui.label("Install, check and switch parser versions without restarting. Settings and granted permissions are stored locally.");
-        let directory = crate::scraper::extensions::default_plugin_directory();
+        let directory = manager.root();
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::Label::new(directory.to_string_lossy()).wrap());
             if ui.button("Copy folder path").clicked() {
@@ -183,12 +186,12 @@ impl ExtensionsManagerUi {
                         .add_filter("ArchiveSift extension", &["asift-plugin", "zip"])
                         .pick_file()
                     {
-                        self.preview(ui.ctx(), path, config, false);
+                        self.preview(ui.ctx(), manager, path, config, false);
                     }
                 }
                 if ui.button("Reload packages").clicked() {
-                    self.start(ui.ctx(), || {
-                        global_manager().reload().map_err(|e| e.to_string())?;
+                    self.start(ui.ctx(), manager, |manager| {
+                        manager.reload().map_err(|e| e.to_string())?;
                         Ok(Reply::Changed)
                     });
                 }
@@ -203,7 +206,7 @@ impl ExtensionsManagerUi {
                     })
                 })
             }) {
-                self.preview(ui.ctx(), path, config, false);
+                self.preview(ui.ctx(), manager, path, config, false);
             }
         }
         if self.worker.is_some() {
@@ -224,10 +227,8 @@ impl ExtensionsManagerUi {
         }
         if !self.state_attempted && self.worker.is_none() {
             self.state_attempted = true;
-            self.start(ui.ctx(), || {
-                Ok(Reply::State(
-                    global_manager().state().map_err(|e| e.to_string())?,
-                ))
+            self.start(ui.ctx(), manager, |manager| {
+                Ok(Reply::State(manager.state().map_err(|e| e.to_string())?))
             });
         }
         if let Some(package) = &self.prepared {
@@ -332,8 +333,8 @@ impl ExtensionsManagerUi {
                 let native = self.native;
                 let report = self.report.clone().expect("reviewed package report");
                 let settings = config.extension_settings.get(&package.manifest.id).cloned();
-                self.start(ui.ctx(), move || {
-                    global_manager()
+                self.start(ui.ctx(), manager, move |manager| {
+                    manager
                         .install(
                             &package,
                             package.package.signer.as_deref(),
@@ -350,7 +351,7 @@ impl ExtensionsManagerUi {
             }
         }
         ui.separator();
-        let registry = crate::scraper::ScraperRegistry::with_all_scrapers();
+        let registry = manager.snapshot();
         if registry.extension_statuses().is_empty() {
             ui.label("No external packages installed. The built-in demo parser is available.");
         }
@@ -379,13 +380,11 @@ impl ExtensionsManagerUi {
                                 if ui.button("Check extension").clicked() {
                                     let id = status.id.clone();
                                     let settings = config.extension_settings.get(&id).cloned();
-                                    self.start(ui.ctx(), move || {
+                                    self.start(ui.ctx(), manager, move |manager| {
                                         let runtime = super::shared_async_runtime()?;
                                         Ok(Reply::Checked(
                                             id.clone(),
-                                            runtime.block_on(
-                                                global_manager().check(&id, settings.as_ref()),
-                                            ),
+                                            runtime.block_on(manager.check(&id, settings.as_ref())),
                                         ))
                                     });
                                 }
@@ -400,8 +399,8 @@ impl ExtensionsManagerUi {
                                     {
                                         let id = status.id.clone();
                                         let enabled = !installed.enabled;
-                                        self.start(ui.ctx(), move || {
-                                            global_manager()
+                                        self.start(ui.ctx(), manager, move |manager| {
+                                            manager
                                                 .set_enabled(&id, enabled)
                                                 .map_err(|e| e.to_string())?;
                                             Ok(Reply::Changed)
@@ -434,8 +433,7 @@ impl ExtensionsManagerUi {
                                     {
                                         let id = status.id.clone();
                                         let settings = config.extension_settings.clone();
-                                        self.start(ui.ctx(), move || {
-                                            let manager = global_manager();
+                                        self.start(ui.ctx(), manager, move |manager| {
                                             let runtime = super::shared_async_runtime()?;
                                             let package = runtime
                                                 .block_on(manager.check_update(&id))
@@ -447,7 +445,13 @@ impl ExtensionsManagerUi {
                                         });
                                     }
                                 } else if ui.button("Import legacy package…").clicked() {
-                                    self.preview(ui.ctx(), status.directory.clone(), config, true);
+                                    self.preview(
+                                        ui.ctx(),
+                                        manager,
+                                        status.directory.clone(),
+                                        config,
+                                        true,
+                                    );
                                 }
                             });
                         });
@@ -509,9 +513,9 @@ impl ExtensionsManagerUi {
             ui.add(egui::TextEdit::multiline(&mut self.source_json).desired_width(540.0).desired_rows(6));
             ui.label("GitHub token (optional replacement; stored only in the system password store)");ui.add(egui::TextEdit::singleline(&mut *self.token).password(true).char_limit(8192));
             if ui.add_enabled(!busy,egui::Button::new("Save source")).clicked(){
-                match serde_json::from_str::<Option<UpdateSource>>(&self.source_json){Ok(source)=>{let mut token=zeroize::Zeroizing::new(String::new());std::mem::swap(&mut token,&mut self.token);let id=id.clone();self.start(ui.ctx(),move||{
+                match serde_json::from_str::<Option<UpdateSource>>(&self.source_json){Ok(source)=>{let mut token=zeroize::Zeroizing::new(String::new());std::mem::swap(&mut token,&mut self.token);let id=id.clone();self.start(ui.ctx(),manager,move |manager|{
                     if let Some(s)=&source{s.validate().map_err(|e|e.to_string())?;if !token.is_empty(){use crate::secure_store::SecretStore;let target=s.credential_target().ok_or("This source does not use a token")?;crate::secure_store::SystemSecretStore.set(&target,&crate::secure_store::Secret::new(token.as_bytes().to_vec())).map_err(|e|e.to_string())?;}}
-                    global_manager().set_source(&id,source).map_err(|e|e.to_string())?;Ok(Reply::Changed)
+                    manager.set_source(&id,source).map_err(|e|e.to_string())?;Ok(Reply::Changed)
                 });self.source_id=None;},Err(e)=>self.message=Some(Err(e.to_string()))}
             }
         });
@@ -550,6 +554,11 @@ mod tests {
     use super::*;
     #[test]
     fn failed_state_load_is_shown_without_spawning_a_worker_on_every_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = super::super::test_extensions(
+            root.path(),
+            crate::scraper::ScraperRegistry::with_public_scrapers(),
+        );
         let ctx = egui::Context::default();
         let mut editor = ExtensionsManagerUi {
             state_attempted: true,
@@ -559,7 +568,7 @@ mod tests {
         for _ in 0..3 {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    editor.render(ui, &AppConfig::default(), false, |_, _, _| None);
+                    editor.render(ui, &manager, &AppConfig::default(), false, |_, _, _| None);
                 });
             });
             assert!(editor.worker.is_none());

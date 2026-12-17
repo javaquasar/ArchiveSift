@@ -22,6 +22,25 @@ impl Error for IncompleteImages {
 }
 
 #[derive(Debug)]
+pub(crate) enum TorrentAccess {
+    Authorization,
+    RateLimit,
+    Unavailable,
+}
+
+impl Display for TorrentAccess {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Authorization => "Torrent authorization required. Sign in under Settings → Accounts and retry the torrent file",
+            Self::RateLimit => "The source has limited torrent downloads. Retry the torrent file later",
+            Self::Unavailable => "The source did not provide a valid torrent file. Retry when the file is available",
+        })
+    }
+}
+
+impl Error for TorrentAccess {}
+
+#[derive(Debug)]
 pub(crate) struct IncompleteAttachments {
     pub failures: Vec<(String, Box<dyn Error + Send + Sync>)>,
 }
@@ -467,6 +486,82 @@ impl Error for DatabaseError {
             Self::QueryRows { source, .. } => Some(source),
             Self::DecodeRow { source, .. } => Some(source),
             Self::MissingRowAfterUpsert { .. } => None,
+        }
+    }
+}
+
+/// Failures from the typed library search and edit operations.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LibraryError {
+    InvalidRating,
+    InvalidMinimumRating,
+    InvalidYear(&'static str),
+    InvalidOffset,
+    PageNotFound,
+    TorrentNotFound,
+    StorageUnavailable,
+    Cancelled,
+    Busy {
+        source: Box<dyn Error + Send + Sync>,
+    },
+    Persistence {
+        source: Box<dyn Error + Send + Sync>,
+    },
+}
+
+impl LibraryError {
+    pub(crate) fn from_database_error(source: Box<dyn Error + Send + Sync>) -> Self {
+        let source = match source.downcast::<Self>() {
+            Ok(error) => return *error,
+            Err(source) => source,
+        };
+        let mut cause: Option<&(dyn Error + 'static)> = Some(source.as_ref());
+        while let Some(error) = cause {
+            match error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code)
+            {
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                    return Self::Busy { source };
+                }
+                Some(rusqlite::ErrorCode::OperationInterrupted) => return Self::Cancelled,
+                _ => {}
+            }
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+            {
+                return Self::Cancelled;
+            }
+            cause = error.source();
+        }
+        Self::Persistence { source }
+    }
+}
+
+impl Display for LibraryError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidRating => "A rating must be between 1 and 5 stars.",
+            Self::InvalidMinimumRating => "A minimum rating must be between 1 and 5 stars.",
+            Self::InvalidYear(message) => message,
+            Self::InvalidOffset => "torrent search offset exceeds SQLite's integer range",
+            Self::PageNotFound => "The item to rate no longer exists.",
+            Self::TorrentNotFound => "The torrent card no longer exists.",
+            Self::StorageUnavailable => "Library storage unavailable.",
+            Self::Cancelled => "The library search was cancelled.",
+            Self::Busy { .. } => "The library is busy. Retry when the other operation finishes.",
+            Self::Persistence { .. } => "The library operation could not be completed.",
+        })
+    }
+}
+
+impl Error for LibraryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Busy { source } | Self::Persistence { source } => Some(source.as_ref()),
+            _ => None,
         }
     }
 }

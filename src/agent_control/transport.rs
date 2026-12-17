@@ -178,6 +178,11 @@ impl AgentSession {
                             if !peer.ip().is_loopback() {
                                 continue;
                             }
+                            // The listener polls without blocking. Request sockets wait
+                            // within their read and write timeouts.
+                            if stream.set_nonblocking(false).is_err() {
+                                continue;
+                            }
                             if clients
                                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                     (n < MAX_CONNECTIONS).then_some(n + 1)

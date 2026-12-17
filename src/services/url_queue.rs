@@ -49,12 +49,19 @@ impl std::error::Error for StorageUnavailable {}
 pub(crate) fn download_failure_kind(
     mut error: &(dyn std::error::Error + 'static),
 ) -> QueueFailureKind {
-    use crate::error::{IncompleteAttachments, IncompleteContent};
+    use crate::error::{IncompleteAttachments, IncompleteContent, TorrentAccess};
     let mut fallback = QueueFailureKind::Download;
     loop {
         use crate::error::{BrowserVerificationRequired, FileStoreError};
         if error.is::<BrowserVerificationRequired>() {
             return QueueFailureKind::BrowserVerification;
+        }
+        if let Some(access) = error.downcast_ref::<TorrentAccess>() {
+            return match access {
+                TorrentAccess::Authorization => QueueFailureKind::Authorization,
+                TorrentAccess::RateLimit => QueueFailureKind::RateLimit,
+                TorrentAccess::Unavailable => QueueFailureKind::Attachment,
+            };
         }
         if let Some(incomplete) = error.downcast_ref::<IncompleteContent>() {
             let images = download_failure_kind(incomplete.images.as_ref());
@@ -162,16 +169,14 @@ impl UrlQueueService {
                     .unwrap_or_default()
                     .as_nanos()
             ));
-            Self::open(ScraperRegistry::with_all_scrapers(), path)
+            Self::open(ScraperRegistry::with_public_scrapers(), path)
         }
         #[cfg(not(test))]
         {
-            let mut service = Self::open(
-                ScraperRegistry::with_all_scrapers(),
-                pending_queue_db_path().into(),
-            )?;
+            let provider = crate::scraper::global_registry().clone();
+            let mut service = Self::open(provider.snapshot(), pending_queue_db_path().into())?;
             service.migrate_legacy_json(pending_queue_path());
-            service.live_registry = Some(crate::scraper::global_registry().clone());
+            service.live_registry = Some(provider);
             Ok(service)
         }
     }
@@ -1542,7 +1547,7 @@ mod tests {
         ];
         persist_queue_urls_at(&json_path, &urls).unwrap();
         let service = UrlQueueService::with_registry_and_queue_path(
-            ScraperRegistry::with_all_scrapers(),
+            ScraperRegistry::with_public_scrapers(),
             &sqlite_path,
         );
 
@@ -1637,7 +1642,7 @@ mod tests {
         let (db, db_path) = temp_db();
         let queue_path = temp_queue_file("drain");
         let service = UrlQueueService::with_registry_and_queue_path(
-            ScraperRegistry::with_all_scrapers(),
+            ScraperRegistry::with_public_scrapers(),
             &queue_path,
         );
         let urls = vec![
@@ -1652,7 +1657,7 @@ mod tests {
         drop(service);
 
         let restored = UrlQueueService::with_registry_and_queue_path(
-            ScraperRegistry::with_all_scrapers(),
+            ScraperRegistry::with_public_scrapers(),
             &queue_path,
         );
         assert_eq!(restored.snapshot().pending, urls);
@@ -1671,7 +1676,7 @@ mod tests {
         let (db, db_path) = temp_db();
         let queue_path = temp_queue_file("active-recovery");
         let service = UrlQueueService::with_registry_and_queue_path(
-            ScraperRegistry::with_all_scrapers(),
+            ScraperRegistry::with_public_scrapers(),
             &queue_path,
         );
         let first = CONTENT_URL.to_string();

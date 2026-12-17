@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::LibraryError;
 use crate::fs::torrent::{valid_year, RELEASE_DATE_KINDS};
 use crate::fs::torrent_metainfo::TorrentMetainfo;
 use crate::models::{
@@ -10,11 +11,22 @@ use rusqlite::functions::FunctionFlags;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "search-benchmark")]
+pub mod benchmark;
+#[cfg(test)]
+mod discovery_tests;
+mod search;
+#[cfg(test)]
+mod search_tests;
+
+use search::{check_search_cancellation, uses_shared_text_matches, TorrentSelection};
+
 const SAVED_TORRENT: &str =
     "length(f.filename)>8 AND lower(substr(f.filename,-8))='.torrent' AND trim(f.local_file_path)<>''";
 const TORRENT_PRESENCE_TTL: Duration = Duration::from_secs(15);
 const MAX_TORRENT_PRESENCE_ENTRIES: usize = 8_192;
 const TORRENT_CANDIDATE_BATCH: usize = 64;
+const TORRENT_DISCOVERY_MIGRATION: &str = "torrent-discovery-v2";
 
 #[derive(Default)]
 pub(super) struct TorrentPresence {
@@ -95,7 +107,14 @@ fn read_torrent_names(root: &Path, relative: &str) -> Option<Vec<String>> {
 }
 
 pub(super) fn initialize(connection: &mut Connection) -> AppResult<()> {
-    let tx = connection.transaction()?;
+    // Take the writer lock before checking the marker so another process cannot
+    // decide to run the same migration while we are backfilling the library.
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let cards_existed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='torrent_cards')",
+        [],
+        |row| row.get(0),
+    )?;
     tx.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS torrent_cards (
@@ -116,14 +135,6 @@ pub(super) fn initialize(connection: &mut Connection) -> AppResult<()> {
             page_id INTEGER PRIMARY KEY REFERENCES source_pages(id) ON DELETE CASCADE,
             payload TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0
         );
-        INSERT OR IGNORE INTO torrent_cards(page_id,primary_studio)
-        SELECT sp.id, COALESCE((
-            SELECT a.value FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id
-            WHERE pa.page_id=sp.id AND a.kind='studio' ORDER BY a.id LIMIT 1
-        ), '') FROM source_pages sp WHERE
-            EXISTS(SELECT 1 FROM page_attachments f WHERE f.page_id=sp.id) OR
-            EXISTS(SELECT 1 FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id
-                WHERE pa.page_id=sp.id AND a.kind IN ('attachment','magnet'));
         INSERT OR IGNORE INTO app_schema_migrations(migration_key) VALUES('torrent-library-v1');
     "#,
     )?;
@@ -157,6 +168,34 @@ pub(super) fn initialize(connection: &mut Connection) -> AppResult<()> {
         "CREATE INDEX IF NOT EXISTS idx_torrent_cards_primary_image ON torrent_cards(primary_image_id) WHERE primary_image_id IS NOT NULL;
          INSERT OR IGNORE INTO app_schema_migrations(migration_key) VALUES('torrent-primary-image-v1');",
     )?;
+    let discovered: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM app_schema_migrations WHERE migration_key=?1)",
+        [TORRENT_DISCOVERY_MIGRATION],
+        |row| row.get(0),
+    )?;
+    if !cards_existed || !discovered {
+        discover_legacy_cards(&tx)?;
+        tx.execute(
+            "INSERT INTO app_schema_migrations(migration_key) VALUES(?1)
+             ON CONFLICT(migration_key) DO UPDATE SET applied_at=excluded.applied_at",
+            [TORRENT_DISCOVERY_MIGRATION],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn discover_legacy_cards(tx: &Transaction<'_>) -> AppResult<()> {
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO torrent_cards(page_id,primary_studio)
+         SELECT sp.id, COALESCE((
+             SELECT a.value FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id
+             WHERE pa.page_id=sp.id AND a.kind='studio' ORDER BY a.id LIMIT 1
+         ), '') FROM source_pages sp WHERE
+             EXISTS(SELECT 1 FROM page_attachments f WHERE f.page_id=sp.id) OR
+             EXISTS(SELECT 1 FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id
+                 WHERE pa.page_id=sp.id AND a.kind IN ('attachment','magnet'));",
+    )?;
     // Earlier builds stored these releases as ordinary image pages. Give
     // them a studio destination without touching already downloaded files.
     let missing = {
@@ -180,20 +219,34 @@ pub(super) fn initialize(connection: &mut Connection) -> AppResult<()> {
         rows
     };
     let ids = missing.iter().map(|(id, _, _, _)| *id).collect::<Vec<_>>();
-    let mut metadata = batch_load_page_attributes(&tx, &ids)?;
+    let mut metadata = batch_load_page_attributes(tx, &ids)?;
     for (page_id, site, url, title) in missing {
         register_studio_card(
-            &tx,
+            tx,
             page_id,
             &site,
             &url,
             &title,
             &metadata.remove(&page_id).unwrap_or_default(),
         )?;
-        apply_overrides(&tx, page_id)?;
-        refresh_page_search_index(&tx, page_id)?;
+        apply_overrides(tx, page_id)?;
+        refresh_page_search_index(tx, page_id)?;
     }
-    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn register_attachment_card(tx: &Transaction<'_>, page_id: i64) -> AppResult<()> {
+    // An attachment alone qualifies a page. Keep existing card fields and
+    // leave the directory unset for a page with no studio layout yet.
+    tx.execute(
+        "INSERT INTO torrent_cards(page_id, primary_studio)
+         SELECT ?1, COALESCE((
+             SELECT a.value FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id
+             WHERE pa.page_id=?1 AND a.kind='studio' ORDER BY a.id LIMIT 1
+         ), '')
+         WHERE NOT EXISTS(SELECT 1 FROM torrent_cards WHERE page_id=?1)",
+        [page_id],
+    )?;
     Ok(())
 }
 
@@ -471,7 +524,7 @@ fn read_card(connection: &Connection, page_id: i64) -> AppResult<TorrentCard> {
 mod tests {
     use super::*;
 
-    fn searchable_page(db: &Database, id: usize, fields: &[(&str, &str)]) -> i64 {
+    pub(super) fn searchable_page(db: &Database, id: usize, fields: &[(&str, &str)]) -> i64 {
         let page = ScrapedItem {
             site_key: "example-source".into(),
             page_url: format!("https://example.test/release/{id}"),
@@ -589,6 +642,105 @@ mod tests {
         let page = database.search_torrents(&query).unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.cards[0].page_id, marked);
+    }
+
+    #[test]
+    fn torrent_file_presence_and_manual_download_mark_are_independent() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join("library.sqlite3");
+        let db = Database::new(&path);
+        db.initialize().unwrap();
+        let set_file = |page, name: &str| {
+            db.save_page_attachment(
+                page,
+                &format!("https://example.test/{page}/{name}"),
+                name,
+                name,
+            )
+            .unwrap();
+        };
+        let mut cells = Vec::new();
+        for (index, (marked, with_file)) in
+            [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .enumerate()
+        {
+            let page = searchable_page(&db, index, &[]);
+            if with_file {
+                let name = format!("fixture-{index}.torrent");
+                fs::write(
+                    root.join(&name),
+                    b"d4:infod6:lengthi1e4:name11:example.mp412:piece lengthi16384e6:pieces20:xxxxxxxxxxxxxxxxxxxxee",
+                )
+                .unwrap();
+                set_file(page, &name);
+            }
+            db.set_torrent_downloaded(page, marked).unwrap();
+            cells.push((page, marked, with_file));
+        }
+        let search = |database: &Database, missing, unmarked| {
+            let query = TorrentQuery {
+                missing_torrent: missing,
+                not_downloaded_only: unmarked,
+                ..Default::default()
+            };
+            let page = database
+                .search_torrent_summaries_with_storage(&query, Some(root), None)
+                .unwrap();
+            let mut ids: Vec<_> = page.cards.iter().map(|card| card.page_id).collect();
+            ids.sort_unstable();
+            assert_eq!(page.total, ids.len());
+            ids
+        };
+        for (missing, unmarked, expected) in [
+            (false, false, 4),
+            (true, false, 2),
+            (false, true, 2),
+            (true, true, 1),
+        ] {
+            let matching: Vec<_> = cells
+                .iter()
+                .filter(|(_, marked, with_file)| (!missing || !with_file) && (!unmarked || !marked))
+                .map(|(id, _, _)| *id)
+                .collect();
+            assert_eq!(matching.len(), expected);
+            assert_eq!(search(&db, missing, unmarked), matching);
+        }
+
+        let empty = searchable_page(&db, 4, &[]);
+        let missing = searchable_page(&db, 5, &[]);
+        let description = searchable_page(&db, 6, &[]);
+        fs::write(root.join("empty.torrent"), b"").unwrap();
+        fs::write(root.join("description.txt"), b"fixture description").unwrap();
+        set_file(empty, "empty.torrent");
+        set_file(missing, "missing.torrent");
+        set_file(description, "description.txt");
+        assert_eq!(
+            search(&db, true, true),
+            [cells[0].0, empty, missing, description]
+        );
+
+        let marked_with_file = cells[3].0;
+        // A reparse updates the page and retains the user-owned mark.
+        assert_eq!(
+            searchable_page(&db, 3, &[("tag", "New tag")]),
+            marked_with_file
+        );
+        let restarted = Database {
+            runtime: Arc::new(DatabaseRuntime::new(path.clone())),
+            path,
+        };
+        assert!(
+            restarted
+                .torrent_card(marked_with_file)
+                .unwrap()
+                .is_downloaded
+        );
+        assert_eq!(
+            search(&restarted, true, false),
+            [cells[0].0, cells[2].0, empty, missing, description]
+        );
     }
 
     #[test]
@@ -828,6 +980,13 @@ mod tests {
                 [persisted.page_id],
             )
             .unwrap();
+        // Model an unavailable release saved before the discovery migration.
+        connection
+            .execute(
+                "DELETE FROM app_schema_migrations WHERE migration_key=?1",
+                [TORRENT_DISCOVERY_MIGRATION],
+            )
+            .unwrap();
         let legacy = PathBuf::from("example-source/example_actor/legacy/001.jpg");
         std::fs::create_dir_all(base.join(legacy.parent().unwrap())).unwrap();
         std::fs::write(base.join(&legacy), b"legacy image").unwrap();
@@ -1061,7 +1220,7 @@ impl Database {
             params![page_id, downloaded],
         )?;
         if changed == 0 {
-            return Err("The torrent card no longer exists.".into());
+            return Err(LibraryError::TorrentNotFound.into());
         }
         Ok(())
     }
@@ -1077,10 +1236,12 @@ impl Database {
     }
 
     pub fn search_torrents(&self, query: &TorrentQuery) -> AppResult<TorrentPage> {
-        let (ids, total) = self.torrent_search_ids(query, None, None)?;
-        let connection = self.connect()?;
-        let cards = read_cards(&connection, &ids)?;
-        Ok(TorrentPage { cards, total })
+        self.read_torrent_page(query, None, None, |connection, ids, total| {
+            Ok(TorrentPage {
+                cards: read_cards(connection, &ids)?,
+                total,
+            })
+        })
     }
 
     pub fn search_torrent_summaries(&self, query: &TorrentQuery) -> AppResult<TorrentSummaryPage> {
@@ -1101,72 +1262,26 @@ impl Database {
         root: Option<&Path>,
         cancellation: Option<&QueryCancellation>,
     ) -> AppResult<TorrentSummaryPage> {
-        let (ids, total) = self.torrent_search_ids(query, root, cancellation)?;
-        if ids.is_empty() {
-            return Ok(TorrentSummaryPage {
-                cards: vec![],
-                total,
-            });
-        }
-        let connection = self.connect()?;
-        let _guard = cancellation
-            .map(|token| token.register(&connection))
-            .transpose()?;
-        let placeholders = vec!["?"; ids.len()].join(",");
-        let mut statement = connection.prepare(&format!(
-            "SELECT sp.id,sp.site_key,tc.primary_studio,
-             COALESCE((SELECT value FROM page_attribute_overrides
-               WHERE page_id=sp.id AND kind='content_title' AND removed=0 LIMIT 1),
-               (SELECT a.value FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id
-               WHERE pa.page_id=sp.id AND a.kind='content_title' AND trim(a.value)<>'' ORDER BY a.id LIMIT 1),sp.title),
-             (SELECT COUNT(*) FROM page_images pi WHERE pi.page_id=sp.id),
-             (SELECT COUNT(*) FROM page_attachments f WHERE f.page_id=sp.id),
-             sp.page_url, sp.user_rating, tc.is_downloaded
-             FROM torrent_cards tc JOIN source_pages sp ON sp.id=tc.page_id WHERE sp.id IN ({placeholders})"))?;
-        let mut summaries = statement
-            .query_map(params_from_iter(&ids), |r| {
-                let summary = TorrentSummary {
-                    page_id: r.get(0)?,
-                    site_key: r.get(1)?,
-                    primary_studio: r.get(2)?,
-                    content_title: r.get(3)?,
-                    image_count: r.get(4)?,
-                    attachment_count: r.get(5)?,
-                    page_url: r.get(6)?,
-                    rating: r.get(7)?,
-                    is_downloaded: r.get(8)?,
-                };
-                Ok((summary.page_id, summary))
-            })?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-        let cards = ids
-            .into_iter()
-            .filter_map(|id| summaries.remove(&id))
-            .collect();
-        Ok(TorrentSummaryPage { cards, total })
+        self.read_torrent_page(query, root, cancellation, search::read_summaries)
     }
 
-    fn torrent_search_ids(
+    fn read_torrent_page<T>(
         &self,
         query: &TorrentQuery,
         root: Option<&Path>,
         cancellation: Option<&QueryCancellation>,
-    ) -> AppResult<(Vec<i64>, usize)> {
+        read: impl FnOnce(&Connection, Vec<i64>, usize) -> AppResult<T>,
+    ) -> AppResult<T> {
         self.with_torrent_search(query, root, cancellation, |connection, sql, values| {
-            let total = connection.query_row(
-                &format!("SELECT COUNT(*){sql}"),
-                params_from_iter(values),
-                |row| row.get(0),
-            )?;
-            let rating_order = super::page_rating_order("sp", query.rating.sort);
-            let mut statement = connection.prepare(&format!(
-                "SELECT sp.id{sql} ORDER BY {rating_order}sp.scraped_at DESC,sp.id DESC LIMIT 40 OFFSET {}",
-                query.offset
-            ))?;
-            let ids = statement
-                .query_map(params_from_iter(values), |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok((ids, total))
+            let selection = TorrentSelection::new(query, sql)?;
+            // IDs, exact total and hydrated fields describe the same committed view.
+            let snapshot = connection.transaction()?;
+            let (ids, total) = selection.execute(&snapshot, values, cancellation)?;
+            check_search_cancellation(cancellation)?;
+            let result = read(&snapshot, ids, total)?;
+            check_search_cancellation(cancellation)?;
+            snapshot.commit()?;
+            Ok(result)
         })
     }
 
@@ -1245,14 +1360,35 @@ impl Database {
         query: &TorrentQuery,
         root: Option<&Path>,
         cancellation: Option<&QueryCancellation>,
-        select: impl FnOnce(&Connection, &str, &[String]) -> AppResult<T>,
+        select: impl FnOnce(&mut Connection, &str, &[String]) -> AppResult<T>,
     ) -> AppResult<T> {
-        let year_bounds = torrent_year_bounds(&query.year)?;
+        self.with_torrent_filter(query, root, cancellation, true, select)
+    }
+
+    pub(super) fn with_applied_torrent_filters<T>(
+        &self,
+        query: &TorrentQuery,
+        root: Option<&Path>,
+        select: impl FnOnce(&mut Connection, &str, &[String]) -> AppResult<T>,
+    ) -> AppResult<T> {
+        self.with_torrent_filter(query, root, None, false, select)
+    }
+
+    fn with_torrent_filter<T>(
+        &self,
+        query: &TorrentQuery,
+        root: Option<&Path>,
+        cancellation: Option<&QueryCancellation>,
+        persist_filename_index: bool,
+        select: impl FnOnce(&mut Connection, &str, &[String]) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let year_bounds = torrent_year_bounds(&query.year).map_err(LibraryError::InvalidYear)?;
         let filename = fold(&query.filename);
-        if let Some(root) = root.filter(|_| !filename.is_empty()) {
+        let legacy_root = root.filter(|_| !filename.is_empty());
+        if let Some(root) = legacy_root.filter(|_| persist_filename_index) {
             self.index_legacy_torrent_names(root, query.site_key.trim(), cancellation)?;
         }
-        let connection = self.connect()?;
+        let mut connection = self.connect()?;
         let _guard = cancellation
             .map(|token| token.register(&connection))
             .transpose()?;
@@ -1268,10 +1404,25 @@ impl Database {
         if query.not_downloaded_only {
             sql.push_str(" AND tc.is_downloaded = 0");
         }
-        if !query.text.trim().is_empty() {
-            sql.push_str(" AND (instr(lower(sp.title),lower(?))>0 OR EXISTS(SELECT 1 FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id WHERE pa.page_id=sp.id AND instr(a.normalized_value,lower(?))>0))
-");
-            values.extend([query.text.trim().into(), query.text.trim().into()]);
+        let text = query.text.trim();
+        if !text.is_empty() {
+            let metadata_match = if uses_shared_text_matches(query) {
+                "sp.id IN (
+                    SELECT pa.page_id FROM attributes a
+                    CROSS JOIN page_attributes pa INDEXED BY idx_page_attributes_attribute_id
+                        ON pa.attribute_id = a.id
+                    WHERE instr(a.normalized_value, lower(?)) > 0
+                )"
+            } else {
+                "EXISTS (
+                    SELECT 1 FROM page_attributes pa JOIN attributes a ON a.id = pa.attribute_id
+                    WHERE pa.page_id = sp.id AND instr(a.normalized_value, lower(?)) > 0
+                )"
+            };
+            sql.push_str(&format!(
+                " AND (instr(lower(sp.title), lower(?)) > 0 OR {metadata_match})"
+            ));
+            values.extend([text.into(), text.into()]);
         }
         let title = query.title.trim();
         if !title.is_empty() {
@@ -1285,14 +1436,37 @@ impl Database {
             values.extend([title.clone(), title]);
         }
         if !filename.is_empty() {
-            sql.push_str(
+            // Applied-filter snapshots write only the job journal. Resolve uncached
+            // legacy filenames on demand with the same bounded torrent-file reader.
+            let file_names = if let Some(root) = legacy_root
+                .filter(|_| !persist_filename_index)
+                .and_then(|root| root.canonicalize().ok())
+            {
+                connection.create_scalar_function(
+                    "legacy_torrent_names",
+                    1,
+                    FunctionFlags::SQLITE_UTF8,
+                    move |ctx| {
+                        let names = read_torrent_names(&root, ctx.get_raw(0).as_str()?);
+                        names
+                            .map(|names| serde_json::to_string(&names))
+                            .transpose()
+                            .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+                    },
+                )?;
+                "COALESCE(f.torrent_file_names,CASE WHEN lower(substr(f.filename,-8))='.torrent'
+                    THEN legacy_torrent_names(f.local_file_path) END)"
+            } else {
+                "f.torrent_file_names"
+            };
+            sql.push_str(&format!(
                 " AND (EXISTS(SELECT 1 FROM page_attachments f WHERE f.page_id=sp.id
                     AND (instr(torrent_fold(f.filename),?)>0 OR EXISTS(
-                      SELECT 1 FROM json_each(f.torrent_file_names) n
+                      SELECT 1 FROM json_each({file_names}) n
                       WHERE instr(torrent_fold(n.value),?)>0)))
                     OR EXISTS(SELECT 1 FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id
                       WHERE pa.page_id=sp.id AND a.kind='video_filename' AND instr(torrent_fold(a.value),?)>0))",
-            );
+            ));
             values.extend([filename.clone(), filename.clone(), filename]);
         }
         let mut video_terms = query
@@ -1340,8 +1514,12 @@ impl Database {
             .filter(|name| !name.is_empty())
         {
             sql.push_str(
-                " AND EXISTS(SELECT 1 FROM page_attributes pa JOIN attributes a ON a.id=pa.attribute_id
-                    WHERE pa.page_id=sp.id AND a.kind='actor' AND instr(torrent_fold(a.value),?)>0)",
+                " AND sp.id IN (
+                    SELECT pa.page_id FROM attributes a
+                    CROSS JOIN page_attributes pa INDEXED BY idx_page_attributes_attribute_id
+                        ON pa.attribute_id = a.id
+                    WHERE a.kind = 'actor' AND instr(torrent_fold(a.value), ?) > 0
+                )",
             );
             values.push(actor.to_lowercase());
         }
@@ -1393,7 +1571,7 @@ impl Database {
             ));
             if let Some(root) = root {
                 if !root.is_dir() {
-                    return Err("Library storage unavailable.".into());
+                    return Err(LibraryError::StorageUnavailable.into());
                 }
                 let root = root.to_path_buf();
                 let checked = std::cell::RefCell::new(HashMap::<String, bool>::new());
@@ -1414,7 +1592,7 @@ impl Database {
             }
             sql.push(')');
         }
-        select(&connection, &sql, &values)
+        select(&mut connection, &sql, &values)
     }
 
     pub(crate) fn update_torrent_primary_image(

@@ -36,8 +36,8 @@ struct SecretInput {
     presence_job: Option<std::sync::mpsc::Receiver<Result<bool, String>>>,
 }
 impl RawSettingsEditor {
-    pub(super) fn refresh_catalog(&mut self) {
-        self.catalog = SettingsCatalog::installed();
+    pub(super) fn refresh_catalog(&mut self, catalog: SettingsCatalog) {
+        self.catalog = catalog;
         self.schema = configuration::schema(&self.catalog).ok();
         let targets = self.catalog.secret_targets();
         self.secrets.retain(|target, _| targets.contains(target));
@@ -51,9 +51,6 @@ impl RawSettingsEditor {
             "Extension settings schema updated. Review and validate your draft before saving."
                 .into(),
         );
-    }
-    pub(super) fn installed(config: &AppConfig) -> Self {
-        Self::new(config, SettingsCatalog::installed())
     }
     pub(super) fn new(config: &AppConfig, catalog: SettingsCatalog) -> Self {
         let baseline = serde_json::to_value(config).unwrap();

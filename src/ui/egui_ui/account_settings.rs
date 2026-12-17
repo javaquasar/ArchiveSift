@@ -23,8 +23,8 @@ struct AccountEntry {
 }
 
 impl AccountSettingsEditor {
-    pub(super) fn installed(config: &AppConfig) -> Self {
-        let providers = ScraperRegistry::with_all_scrapers()
+    pub(super) fn installed(config: &AppConfig, registry: &ScraperRegistry) -> Self {
+        let providers = registry
             .extension_statuses()
             .iter()
             .filter(|status| status.loaded)

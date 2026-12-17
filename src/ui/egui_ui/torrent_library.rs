@@ -8,6 +8,7 @@ use super::app_window::{
 use super::background_executor::spawn_background;
 use super::creator_filter::CreatorFilter;
 use super::download_status::DownloadStatus;
+use super::metadata_refresh::{MetadataRefreshUi, Scope as MetadataScope};
 use super::preview_loader::{
     ImageLoadMode, PreviewLoader, PreviewRequestDisposition, PreviewSource,
 };
@@ -19,9 +20,11 @@ use crate::models::{
     TorrentField, TorrentImage, TorrentQuery, TorrentSummaryPage, TORRENT_UNAVAILABLE_NOTICE,
     TORRENT_VIDEO_FIELDS,
 };
+use crate::scraper::RegistryProvider;
 use crate::services::torrent_library::{
     generated_directory, MoveProgress, TorrentLibrary, TorrentMovePlan,
 };
+use crate::services::SearchService;
 use eframe::egui;
 
 const MAX_COVER_PAGES: usize = 2;
@@ -152,7 +155,7 @@ enum Outcome {
 }
 enum Message {
     Progress(MoveProgress),
-    Finished(Result<Outcome, String>),
+    Finished(u64, Result<Outcome, String>),
 }
 
 pub(super) struct TorrentLibraryUi {
@@ -192,6 +195,11 @@ pub(super) struct TorrentLibraryUi {
     textures: SizedLruCache<String, egui::TextureHandle>,
     cover_textures: SizedLruCache<String, egui::TextureHandle>,
     viewer_request: Option<i64>,
+    metadata: MetadataRefreshUi,
+    reload_during_edit: bool,
+    editor_conflict: bool,
+    catalog_generation: u64,
+    reopen_card: Option<i64>,
 }
 
 impl Default for TorrentLibraryUi {
@@ -236,6 +244,11 @@ impl Default for TorrentLibraryUi {
             textures: SizedLruCache::new(96, 48 * 1024 * 1024),
             cover_textures: SizedLruCache::new(MAX_COVER_PAGES, COVER_CACHE_BYTES),
             viewer_request: None,
+            metadata: MetadataRefreshUi::default(),
+            reload_during_edit: false,
+            editor_conflict: false,
+            catalog_generation: 0,
+            reopen_card: None,
         }
     }
 }
@@ -269,6 +282,48 @@ impl TorrentLibraryUi {
             self.reload = true;
         } else if self.busy {
             self.reload = true;
+        }
+    }
+
+    pub(super) fn apply_torrent_downloaded(&mut self, page_id: i64, downloaded: bool) {
+        if let Some(summary) = self
+            .page
+            .cards
+            .iter_mut()
+            .find(|card| card.page_id == page_id)
+        {
+            summary.is_downloaded = downloaded;
+        }
+        if let Some(card) = self
+            .selected
+            .as_mut()
+            .filter(|card| card.page_id == page_id)
+        {
+            Arc::make_mut(card).is_downloaded = downloaded;
+        }
+        if self.applied.not_downloaded_only {
+            self.applied.offset = 0;
+            self.reload = true;
+        }
+    }
+
+    pub(super) fn invalidate_agent_edits(&mut self, overflowed: bool) {
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
+        if overflowed {
+            self.applied.offset = 0;
+        }
+        self.reload |= self.busy || overflowed;
+        self.reload_during_edit |= self.reload;
+    }
+
+    fn preserve_visible_flags(&self, card: &mut TorrentCard) {
+        if let Some(current) = self
+            .selected
+            .as_ref()
+            .filter(|current| current.page_id == card.page_id)
+        {
+            card.rating = current.rating;
+            card.is_downloaded = current.is_downloaded;
         }
     }
 
@@ -417,6 +472,31 @@ impl TorrentLibraryUi {
         }
     }
 
+    pub(super) fn poll_metadata(
+        &mut self,
+        ctx: &egui::Context,
+        config: &AppConfig,
+        provider: &RegistryProvider,
+    ) -> bool {
+        if !self.metadata.poll(ctx, config, provider) {
+            return false;
+        }
+        self.actor_suggestions.clear();
+        self.filters.facet_suggestions.clear();
+        self.filters.creators.invalidate_suggestions();
+        if self.editing && !self.actor_input.trim().is_empty() {
+            self.pending_command
+                .get_or_insert_with(|| crate::ui::UiCommand::SuggestActors {
+                    database_path: config.database_path.clone(),
+                    query: self.actor_input.trim().to_owned(),
+                });
+        }
+        self.refresh_suggestions = true;
+        self.reload = true;
+        self.reload_during_edit = true;
+        true
+    }
+
     pub(super) fn set_facet_suggestions(
         &mut self,
         facet: TorrentFacet,
@@ -451,9 +531,10 @@ impl TorrentLibraryUi {
                 Message::Progress(p) => {
                     self.status = Some(format!("Moving files: {} / {}", p.completed, p.total))
                 }
-                Message::Finished(result) => {
+                Message::Finished(generation, result) => {
                     self.busy = false;
                     self.receiver = None;
+                    let stale = self.catalog_generation != generation;
                     match result {
                         Ok(Outcome::Recovered) => (),
                         Ok(Outcome::FolderLocated(folder)) => {
@@ -471,18 +552,39 @@ impl TorrentLibraryUi {
                             self.plan = None;
                             self.status = None;
                         }
+                        Ok(Outcome::Loaded(..)) if stale => {}
                         Ok(Outcome::Loaded(page, suggestions, card)) => {
                             self.page = page;
                             self.suggestions = suggestions;
                             self.refresh_suggestions = false;
                             self.loaded = true;
-                            let details_open = self.details_open;
-                            if let Some(card) = card {
-                                self.select(card);
+                            if self.editing {
+                                self.editor_conflict =
+                                    self.selected.as_ref().is_some_and(|draft| {
+                                        card.as_ref().is_none_or(|current| {
+                                            current.revision != draft.revision
+                                        })
+                                    });
+                                if let (Some(draft), Some(current)) = (&mut self.selected, &card) {
+                                    if draft.page_id == current.page_id {
+                                        let draft = Arc::make_mut(draft);
+                                        draft.rating = current.rating;
+                                        draft.is_downloaded = current.is_downloaded;
+                                    }
+                                }
                             } else {
-                                self.selected = None;
+                                let details_open = self.details_open;
+                                if let Some(card) = card {
+                                    self.select(card);
+                                } else {
+                                    self.selected = None;
+                                }
+                                self.details_open = details_open && self.selected.is_some();
                             }
-                            self.details_open = details_open && self.selected.is_some();
+                        }
+                        Ok(Outcome::Selected(card)) if stale => {
+                            self.reopen_card = Some(card.page_id);
+                            self.status = None;
                         }
                         Ok(Outcome::Selected(card)) => {
                             self.select(card);
@@ -492,7 +594,10 @@ impl TorrentLibraryUi {
                             self.plan = Some(Arc::new(plan));
                             self.status = None;
                         }
-                        Ok(Outcome::Saved(card)) => {
+                        Ok(Outcome::Saved(mut card)) => {
+                            if stale {
+                                self.preserve_visible_flags(&mut card);
+                            }
                             self.select(card);
                             self.plan = None;
                             self.changed = true;
@@ -501,7 +606,10 @@ impl TorrentLibraryUi {
                             self.status = Some("Card saved. File paths updated.".into());
                             self.invalidate_previews();
                         }
-                        Ok(Outcome::PrimaryImageSaved(card)) => {
+                        Ok(Outcome::PrimaryImageSaved(mut card)) => {
+                            if stale {
+                                self.preserve_visible_flags(&mut card);
+                            }
                             self.edit.primary_image_id = card.primary_image_id;
                             self.cover_count = leading_covers(&card);
                             self.selected = Some(Arc::new(card));
@@ -511,24 +619,8 @@ impl TorrentLibraryUi {
                             page_id,
                             downloaded,
                         }) => {
-                            if let Some(summary) = self
-                                .page
-                                .cards
-                                .iter_mut()
-                                .find(|card| card.page_id == page_id)
-                            {
-                                summary.is_downloaded = downloaded;
-                            }
-                            if let Some(card) = self
-                                .selected
-                                .as_mut()
-                                .filter(|card| card.page_id == page_id)
-                            {
-                                Arc::make_mut(card).is_downloaded = downloaded;
-                            }
-                            if self.applied.not_downloaded_only {
-                                self.applied.offset = 0;
-                                self.reload = true;
+                            if !stale {
+                                self.apply_torrent_downloaded(page_id, downloaded);
                             }
                             self.status = None;
                         }
@@ -559,6 +651,7 @@ impl TorrentLibraryUi {
         self.selected = Some(card);
         self.details_open = true;
         self.editing = false;
+        self.editor_conflict = false;
         self.inputs = Default::default();
         self.organize = false;
         self.plan = None;
@@ -597,9 +690,10 @@ impl TorrentLibraryUi {
         self.busy = true;
         self.error = None;
         let ctx = ctx.clone();
+        let generation = self.catalog_generation;
         if let Err(error) = spawn_background(move || {
             let result = work(tx.clone(), ctx.clone());
-            let _ = tx.send(Message::Finished(result));
+            let _ = tx.send(Message::Finished(generation, result));
             ctx.request_repaint();
         }) {
             self.busy = false;
@@ -623,7 +717,7 @@ impl TorrentLibraryUi {
         let database = Database::new(&config.database_path);
         self.status = Some("Saving download status…".into());
         self.job(ctx, move |_, _| {
-            database
+            SearchService::new(database)
                 .set_torrent_downloaded(page_id, downloaded)
                 .map(|()| Outcome::DownloadStatusSaved {
                     page_id,
@@ -641,12 +735,16 @@ impl TorrentLibraryUi {
         let selected = self.selected.as_ref().map(|card| card.page_id);
         let cached_suggestions = (!self.refresh_suggestions).then(|| self.suggestions.clone());
         self.reload = false;
+        self.reload_during_edit = false;
         self.job(ctx, move |_, _| {
             let run = || -> crate::AppResult<Outcome> {
                 database.initialize()?;
                 TorrentLibrary::new(database.clone(), &root).recover()?;
-                let page =
-                    database.search_torrent_summaries_with_storage(&query, Some(&root), None)?;
+                let page = SearchService::new(database.clone()).search_torrent_summaries(
+                    &query,
+                    Some(&root),
+                    None,
+                )?;
                 let card = selected.map(|id| database.torrent_card(id)).transpose()?;
                 let suggestions = if let Some(cached) = cached_suggestions {
                     cached
@@ -670,8 +768,15 @@ impl TorrentLibraryUi {
         sites: &[String],
         downloads: &mut DownloadStatus,
         can_rate: bool,
+        provider: &RegistryProvider,
     ) {
-        if (!self.loaded || self.reload) && !self.busy && !self.editing {
+        if self.can_open_card() {
+            if let Some(id) = self.reopen_card.take() {
+                self.open_card(ui.ctx(), config, id);
+            }
+        }
+        if (!self.loaded || self.reload) && !self.busy && (!self.editing || self.reload_during_edit)
+        {
             self.load(ui.ctx(), config);
         }
         self.install_previews(ui.ctx());
@@ -693,6 +798,18 @@ impl TorrentLibraryUi {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{} torrent cards", self.page.total));
+            ui.menu_button("Reparse metadata", |ui| {
+                if ui.button("All matching results").clicked() {
+                    self.metadata.open(ui.ctx(), config, provider, MetadataScope::AllMatches(Box::new(self.applied.clone())));
+                    ui.close_menu();
+                }
+                if let Some(card) = &self.selected {
+                    if ui.button("Selected card").clicked() {
+                        self.metadata.open(ui.ctx(), config, provider, MetadataScope::Card(card.page_id, card.content_title().to_owned()));
+                        ui.close_menu();
+                    }
+                }
+            });
             if ui
                 .add_enabled(
                     !self.busy && !self.editing && self.plan.is_none() && self.applied.offset > 0,
@@ -785,6 +902,7 @@ impl TorrentLibraryUi {
             self.render_cards(ui, config, height, downloads, can_rate);
         }
         self.confirm(ui.ctx(), config);
+        self.metadata.render(ui.ctx(), config, provider);
     }
 
     fn render_cards(
@@ -1480,10 +1598,14 @@ impl TorrentLibraryUi {
 
     fn render_editor(&mut self, ui: &mut egui::Ui, config: &AppConfig, card: &Arc<TorrentCard>) {
         let mut cancel = false;
+        if self.editor_conflict {
+            ui.colored_label(ui.visuals().error_fg_color,
+                "The saved card changed while you were editing. Your draft is still open. Cancel edits to reload the current card.");
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !self.busy && self.plan.is_none(),
+                    !self.busy && self.plan.is_none() && !self.editor_conflict,
                     egui::Button::new("Review and save"),
                 )
                 .clicked()
@@ -1511,6 +1633,7 @@ impl TorrentLibraryUi {
                 .clicked();
         });
         if cancel {
+            self.reload |= self.editor_conflict;
             self.select(Arc::clone(card));
             ui.ctx().request_repaint();
             return;
@@ -1811,13 +1934,17 @@ impl TorrentLibraryUi {
                         }
                     });
                 ui.add_enabled_ui(!self.busy, |ui| {
+                    if self.editor_conflict {
+                        ui.colored_label(ui.visuals().error_fg_color,
+                            "The saved card changed. Cancel this confirmation to return to your draft.");
+                    }
                     ui.horizontal(|ui| {
                         if ui
-                            .button(if plan.files.is_empty() {
-                                "Confirm and save"
-                            } else {
-                                "Confirm and move"
-                            })
+                            .add_enabled(!self.editor_conflict, egui::Button::new(if plan.files.is_empty() {
+                                    "Confirm and save"
+                                } else {
+                                    "Confirm and move"
+                                }))
                             .clicked()
                         {
                             let library = TorrentLibrary::new(
@@ -2358,6 +2485,9 @@ mod tests {
                         &[],
                         &mut DownloadStatus::default(),
                         true,
+                        &RegistryProvider::new(
+                            crate::scraper::ScraperRegistry::with_public_scrapers(),
+                        ),
                     )
                 });
             },
@@ -2443,6 +2573,115 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         changed
+    }
+
+    #[test]
+    fn agent_download_edit_refreshes_filtered_torrents_and_preserves_a_draft() {
+        let (_root, config, db, mut editor, ctx) = fixture();
+        let draft_id = editor.selected.as_ref().unwrap().page_id;
+        let other_id = db
+            .upsert_scraped_item(&ScrapedItem {
+                site_key: "fixture".into(),
+                page_url: "https://example.test/other-torrent".into(),
+                title: "Another torrent".into(),
+                raw_html: String::new(),
+                images: vec![],
+                attributes: vec![MetadataAttribute {
+                    kind: "magnet".into(),
+                    label: "Magnet".into(),
+                    value: "magnet:?xt=urn:btih:0123456789012345678901234567890123456789".into(),
+                    source_url: None,
+                    is_female: None,
+                }],
+            })
+            .unwrap()
+            .page_id;
+        editor.applied.not_downloaded_only = true;
+        let old_page = db.search_torrent_summaries(&editor.applied).unwrap();
+        assert_eq!(old_page.total, 2);
+        editor.page = old_page.clone();
+        click(&mut editor, &config, &ctx, "Edit");
+        editor.edit.description = Some("Unrelated unsaved draft".into());
+        editor.actor_input = "Typed actor".into();
+        editor.applied.offset = 40;
+        let (send, receive) = mpsc::sync_channel(1);
+        editor.receiver = Some(receive);
+        editor.busy = true;
+        send.send(Message::Finished(
+            editor.catalog_generation,
+            Ok(Outcome::Loaded(
+                old_page,
+                Suggestions::default(),
+                Some(db.torrent_card(draft_id).unwrap()),
+            )),
+        ))
+        .unwrap();
+
+        SearchService::new(db.clone())
+            .set_torrent_downloaded(other_id, true)
+            .unwrap();
+        editor.apply_torrent_downloaded(other_id, true);
+        editor.invalidate_agent_edits(false);
+        editor.poll();
+        assert!(
+            editor
+                .page
+                .cards
+                .iter()
+                .find(|card| card.page_id == other_id)
+                .unwrap()
+                .is_downloaded
+        );
+        assert_eq!(editor.applied.offset, 0);
+        render(&mut editor, &config, &ctx, vec![]);
+        finish(&mut editor);
+        assert_eq!(editor.page.total, 1);
+        assert_eq!(editor.page.cards[0].page_id, draft_id);
+        assert!(editor.editing);
+        assert_eq!(editor.selected.as_ref().unwrap().page_id, draft_id);
+        assert_eq!(
+            editor.edit.description.as_deref(),
+            Some("Unrelated unsaved draft")
+        );
+        assert_eq!(editor.actor_input, "Typed actor");
+    }
+
+    #[test]
+    fn metadata_refresh_reload_preserves_an_open_editor_and_flags_revision_conflict() {
+        let (_root, config, db, mut editor, ctx) = fixture();
+        let card = editor.selected.as_ref().unwrap();
+        let (page_id, draft_revision) = (card.page_id, card.revision);
+        click(&mut editor, &config, &ctx, "Edit");
+        editor.edit.description = Some("User's unsaved description".into());
+        editor.actor_input = "Artist still being typed".into();
+        rusqlite::Connection::open(&config.database_path)
+            .unwrap()
+            .execute(
+                "UPDATE torrent_cards SET revision=revision+1 WHERE page_id=?1",
+                [page_id],
+            )
+            .unwrap();
+        editor.reload = true;
+        editor.reload_during_edit = true;
+        render(&mut editor, &config, &ctx, vec![]);
+        finish(&mut editor);
+        assert!(editor.editor_conflict);
+        assert_eq!(editor.selected.as_ref().unwrap().revision, draft_revision);
+        assert_eq!(
+            editor.edit.description.as_deref(),
+            Some("User's unsaved description")
+        );
+        assert_eq!(editor.actor_input, "Artist still being typed");
+        click(&mut editor, &config, &ctx, "Review and save");
+        assert!(!editor.busy);
+        click(&mut editor, &config, &ctx, "Cancel edits");
+        render(&mut editor, &config, &ctx, vec![]);
+        finish(&mut editor);
+        assert_eq!(
+            editor.selected.as_ref().unwrap().revision,
+            db.torrent_card(page_id).unwrap().revision
+        );
+        assert!(!editor.editor_conflict);
     }
 
     #[test]
@@ -2534,7 +2773,7 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
             assert!(
-                matches!(message, Message::Finished(Ok(Outcome::FolderLocated(path))) if path == expected)
+                matches!(message, Message::Finished(_, Ok(Outcome::FolderLocated(path))) if path == expected)
             );
             editor.busy = false;
             editor.status = None;

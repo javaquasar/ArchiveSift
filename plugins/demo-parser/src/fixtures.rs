@@ -17,6 +17,33 @@ pub fn execute(input: &Request) -> Result<Option<Action>, String> {
         }
         "fetch-denied" => Action::Fetch(FetchRequest::get("https://ungranted.invalid/secret")),
         "fetch-repeat" => Action::Fetch(FetchRequest::get(input.url.clone())),
+        "archive-continuation" => {
+            if let Some(response) = &input.response {
+                if input.state.as_deref() != Some("fixture archive state")
+                    || response.url != input.url
+                    || response.status != 200
+                    || response.content_type.as_deref() != Some("text/html; charset=utf-8")
+                    || !response.body.contains("fixture archived HTML")
+                {
+                    return Err("archive fixture received the wrong response or state".into());
+                }
+                Action::Content(Content {
+                    title: "Archive fixture".into(),
+                    images: vec![],
+                    attributes: vec![Attribute {
+                        kind: "actor".into(),
+                        label: "Actor".into(),
+                        value: "Example Continuation".into(),
+                        source_url: None,
+                        is_female: None,
+                    }],
+                })
+            } else {
+                let mut fetch = FetchRequest::get(input.url.clone());
+                fetch.state = Some("fixture archive state".into());
+                Action::Fetch(fetch)
+            }
+        }
         "image-denied" => Action::Content(Content {
             title: "Denied image".into(),
             images: vec![Image {

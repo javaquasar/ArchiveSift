@@ -277,6 +277,9 @@ pub enum UiCommand {
         allow_downloads: bool,
         rotate: bool,
     },
+    SetAgentLibraryEditPermission {
+        allowed: bool,
+    },
     ApplyConfiguration {
         document: serde_json::Value,
         expected: serde_json::Value,

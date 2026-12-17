@@ -12,6 +12,7 @@ mod icon;
 mod image_access;
 mod knife_filters;
 mod knife_import;
+mod metadata_refresh;
 mod peerlume;
 mod preview_loader;
 mod queue_snapshots;
@@ -32,7 +33,7 @@ use std::thread;
 use eframe::egui;
 use futures::StreamExt;
 
-use crate::agent_control::{wire::ErrorCode as AgentError, AgentSession};
+use crate::agent_control::{wire::ErrorCode as AgentError, AgentSession, LibraryChanges};
 use crate::app::AppConfig;
 use crate::clipboard_listener::{spawn_clipboard_watcher, ClipboardEvent};
 use crate::db::{
@@ -43,6 +44,7 @@ use crate::models::{
     DateBrowseDirection, DateGroupCursor, DateGroupPage, DeleteMode, SearchCursor,
     SearchImageResult, SearchQuery, SearchResultPage, TorrentFacet, TorrentQuery, UrlQueueReport,
 };
+use crate::scraper::extensions::{manager::ExtensionManager, settings::SettingsCatalog};
 use crate::services::url_queue::{self, QueueJob};
 use crate::services::{
     ContentDownloadService, SearchService, SettingsService, StorageSettings, UrlQueueService,
@@ -86,26 +88,40 @@ impl UiBackend for EguiBackend {
 
 struct StartupData {
     queue: Arc<UrlQueueService>,
+    extensions: ExtensionManager,
     database_exists: bool,
     warning: Option<String>,
 }
 
 impl StartupData {
-    fn prepare(config: &AppConfig) -> AppResult<Self> {
-        let queue = Arc::new(UrlQueueService::try_new()?);
-        crate::scraper::global_registry().configure_settings(config.extension_settings.clone());
+    fn prepare(config: &AppConfig, queue: UrlQueueService, extensions: ExtensionManager) -> Self {
+        extensions
+            .provider()
+            .configure_settings(config.extension_settings.clone());
         let database_exists = std::path::Path::new(&config.database_path).is_file();
         let database = Database::new(&config.database_path);
         let warning = queue
             .prune_processed(&database)
             .err()
             .map(|error| error.to_string());
-        Ok(Self {
-            queue,
+        Self {
+            queue: Arc::new(queue),
+            extensions,
             database_exists,
             warning,
-        })
+        }
     }
+}
+
+#[cfg(test)]
+fn test_extensions(
+    root: &std::path::Path,
+    registry: crate::scraper::ScraperRegistry,
+) -> ExtensionManager {
+    ExtensionManager::new(
+        root.join("plugins"),
+        crate::scraper::RegistryProvider::new(registry),
+    )
 }
 
 enum DesktopSession {
@@ -123,8 +139,11 @@ impl DesktopSession {
         let (sender, result) = repainting_channel(&ctx, 1);
         let worker_config = config.clone();
         match spawn_background(move || {
-            let _ = sender
-                .send(StartupData::prepare(&worker_config).map_err(|error| error.to_string()));
+            let result = UrlQueueService::try_new().map(|queue| {
+                let extensions = crate::scraper::extensions::manager::global_manager().clone();
+                StartupData::prepare(&worker_config, queue, extensions)
+            });
+            let _ = sender.send(result.map_err(|error| error.to_string()));
         }) {
             Ok(()) => Self::Starting {
                 config: Box::new(config),
@@ -203,6 +222,7 @@ struct SuggestionJob {
     database_path: String,
     query: String,
     kind: SuggestionKind,
+    credit_generation: u64,
 }
 
 struct SearchMutationResult {
@@ -272,7 +292,7 @@ struct DesktopApp {
     state_rx: mpsc::Receiver<WorkerState>,
     state_tx: RepaintingSender<WorkerState>,
     suggestion_worker: CoalescingWorker<SuggestionKind, SuggestionJob>,
-    search_cancellation: Option<QueryCancellation>,
+    search_cancellation: Option<(u64, QueryCancellation)>,
     metadata_worker: CoalescingWorker<(), MetadataJob>,
     metadata_generation: Option<(String, u64, QueryCancellation)>,
     repaint_context: egui::Context,
@@ -395,6 +415,8 @@ fn suggestion_worker(
                 results,
             },
             SuggestionKind::Actor => WorkerState::ActorSuggestions {
+                database_path,
+                generation: job.credit_generation,
                 query: job.query,
                 results,
             },
@@ -408,6 +430,7 @@ fn suggestion_worker(
             },
             SuggestionKind::Creator => WorkerState::CreatorSuggestions {
                 database_path,
+                generation: job.credit_generation,
                 query: job.query,
                 results,
             },
@@ -424,8 +447,18 @@ fn suggestion_worker(
 
 impl DesktopApp {
     #[cfg(test)]
-    fn new(config: AppConfig, repaint_context: egui::Context) -> Self {
-        let startup = StartupData::prepare(&config).unwrap();
+    fn new(
+        config: AppConfig,
+        repaint_context: egui::Context,
+        root: &std::path::Path,
+        registry: crate::scraper::ScraperRegistry,
+    ) -> Self {
+        let extensions = test_extensions(root, registry);
+        let queue = UrlQueueService::with_provider_and_queue_path(
+            extensions.provider().clone(),
+            root.join("queue.sqlite3"),
+        );
+        let startup = StartupData::prepare(&config, queue, extensions);
         let mut app = Self::from_startup(config, repaint_context, startup);
         // Most controller tests use a deterministic fixture snapshot.
         app.queue_snapshots = None;
@@ -452,7 +485,12 @@ impl DesktopApp {
             .clipboard_listener_enabled
             .then(|| clipboard_event_channel(&repaint_context));
         let recover = config.has_download_folder() && startup.database_exists;
-        let mut window = AppWindow::new(config, UiLog::default(), Arc::clone(&live_presets));
+        let mut window = AppWindow::new(
+            config,
+            UiLog::default(),
+            Arc::clone(&live_presets),
+            startup.extensions,
+        );
         let startup_args = std::env::args_os().skip(1).collect::<Vec<_>>();
         if startup_args.len() == 2 && startup_args[0] == "--install-extension" {
             window.review_extension(&repaint_context, PathBuf::from(&startup_args[1]));
@@ -529,7 +567,7 @@ impl DesktopApp {
     fn set_agent_access(&mut self, enabled: bool, allow_downloads: bool, rotate: bool) {
         self.agent_epoch = self.agent_epoch.wrapping_add(1);
         if enabled && self.window.storage_settings_applying() {
-            self.agent_session = None;
+            self.close_agent_session();
             self.window.agent_access.failed(
                 "Wait for storage settings to finish applying before enabling agent access.",
             );
@@ -538,18 +576,19 @@ impl DesktopApp {
         self.window.agent_access.enabled = enabled;
         self.window.agent_access.downloads = enabled && allow_downloads;
         if !enabled {
-            self.agent_session = None;
+            self.close_agent_session();
             self.window.agent_access.disabled();
             return;
         }
         if rotate {
-            self.agent_session = None;
+            self.close_agent_session();
         }
         if let Some(session) = &self.agent_session {
             session.service().set_download_permission(allow_downloads);
             self.window.agent_access.busy = false;
             return;
         }
+        self.window.agent_access.library_edits = false;
         self.window.agent_access.busy = true;
         if self.agent_starting {
             return;
@@ -569,6 +608,27 @@ impl DesktopApp {
         }) {
             self.agent_starting = false;
             self.window.agent_access.failed(&error);
+        }
+    }
+
+    fn close_agent_session(&mut self) {
+        if let Some(session) = self.agent_session.take() {
+            let service = session.service();
+            service.disable();
+            if service.bound_to(&self.window.config) {
+                self.apply_agent_library_changes(service.take_library_changes());
+            }
+        }
+    }
+
+    fn set_agent_library_edit_permission(&mut self, allowed: bool) {
+        self.window.agent_access.library_edits = false;
+        if let Some(session) = &self.agent_session {
+            let service = session.service();
+            if service.bound_to(&self.window.config) && !self.window.storage_settings_applying() {
+                service.set_library_edit_permission(allowed);
+                self.window.agent_access.library_edits = service.allow_library_edits();
+            }
         }
     }
 
@@ -618,30 +678,48 @@ impl DesktopApp {
                 Err(error) => self.window.agent_access.failed(error.message()),
             }
         }
-        let process = if let Some(session) = &self.agent_session {
+        let (process, changes) = if let Some(session) = &self.agent_session {
             self.window.agent_access.requests = session.service().request_count();
-            session.service().take_processor_request()
+            (
+                session.service().take_processor_request(),
+                session.service().take_library_changes(),
+            )
         } else {
-            false
+            (false, LibraryChanges::default())
         };
+        self.apply_agent_library_changes(changes);
         if process {
             self.start_processor_if_needed(self.window.config.clone());
         }
     }
 
-    fn enqueue_manual_url(&mut self, config: AppConfig) {
-        let window = &mut self.window;
-        if !config.has_download_folder() {
-            window.error = Some("Select a download directory to enable scraping.".to_string());
+    fn apply_agent_library_changes(&mut self, changes: LibraryChanges) {
+        if changes.is_empty() {
             return;
         }
-        window.error = None;
+        let interrupted_search = if changes.overflowed || !changes.ratings.is_empty() {
+            self.cancel_metadata();
+            self.cancel_image_search()
+        } else {
+            false
+        };
+        self.window
+            .apply_agent_library_changes(changes, interrupted_search);
+    }
+
+    fn enqueue_manual_url(&mut self, config: AppConfig) {
+        if !config.has_download_folder() {
+            self.window.error = Some("Select a download directory to enable scraping.".to_string());
+            return;
+        }
+        self.window.error = None;
         let settings = SettingsService::new();
         let mut config = config;
         let active_folder = config.download_folder.clone();
         settings.set_active_download_dir(&mut config, active_folder);
+        self.revoke_agent_for_storage_change(&config);
         let _ = config.save();
-        window.config = config.clone();
+        self.window.config = config.clone();
 
         let database = Database::new(&config.database_path);
         match self
@@ -854,14 +932,26 @@ impl DesktopApp {
     }
 
     fn set_active_download_folder(&mut self, folder: String) {
-        let window = &mut self.window;
         let settings = SettingsService::new();
-        settings.set_active_download_dir(&mut window.config, &folder);
-        if let Err(error) = window.config.save() {
-            window.error = Some(error.to_string());
-            window
+        let mut config = self.window.config.clone();
+        settings.set_active_download_dir(&mut config, &folder);
+        self.revoke_agent_for_storage_change(&config);
+        self.window.config = config;
+        if let Err(error) = self.window.config.save() {
+            self.window.error = Some(error.to_string());
+            self.window
                 .log
                 .push(format!("Failed to save download folder history: {}", error));
+        }
+    }
+
+    fn revoke_agent_for_storage_change(&mut self, config: &AppConfig) {
+        let current = &self.window.config;
+        if self.window.agent_access.enabled
+            && (current.database_path != config.database_path
+                || current.effective_download_dir() != config.effective_download_dir())
+        {
+            self.set_agent_access(false, false, false);
         }
     }
 
@@ -904,9 +994,7 @@ impl DesktopApp {
                 if !config.clipboard_listener_enabled {
                     self.clipboard_rx = None;
                 }
-                if let Some(cancellation) = self.search_cancellation.take() {
-                    cancellation.cancel();
-                }
+                self.cancel_image_search();
                 // Old metadata and suggestion jobs must never populate the new
                 // library, even if their database IDs happen to match.
                 let (state_tx, state_rx) =
@@ -920,7 +1008,9 @@ impl DesktopApp {
                 log.push("Storage settings saved and applied.");
                 self.window.apply_storage_config(config);
                 self.start_blade_index();
-                crate::scraper::global_registry()
+                self.window
+                    .extensions
+                    .provider()
                     .configure_settings(self.window.config.extension_settings.clone());
             }
             Err(error) => {
@@ -959,20 +1049,17 @@ impl DesktopApp {
         document: Option<(serde_json::Value, serde_json::Value)>,
         config_path: PathBuf,
     ) {
-        self.start_configuration_job(
-            document,
-            config_path,
-            crate::scraper::extensions::settings::SettingsCatalog::installed,
-        );
+        let extension_root = self.window.extensions.root().to_owned();
+        self.start_configuration_job(document, config_path, move || {
+            SettingsCatalog::discover(&extension_root)
+        });
     }
 
     fn start_configuration_job(
         &mut self,
         document: Option<(serde_json::Value, serde_json::Value)>,
         config_path: PathBuf,
-        load_catalog: impl FnOnce() -> crate::scraper::extensions::settings::SettingsCatalog
-            + Send
-            + 'static,
+        load_catalog: impl FnOnce() -> SettingsCatalog + Send + 'static,
     ) {
         if self.window.storage_settings_applying() {
             return;
@@ -1089,16 +1176,14 @@ impl DesktopApp {
         append: bool,
     ) {
         self.cancel_metadata();
+        self.cancel_image_search();
         self.start_numeric_index(&database_path, NumberField::for_query(&query));
         let window = &mut self.window;
         window.running = true;
         window.error = None;
 
-        if let Some(cancellation) = self.search_cancellation.take() {
-            cancellation.cancel();
-        }
         let cancellation = QueryCancellation::default();
-        self.search_cancellation = Some(cancellation.clone());
+        self.search_cancellation = Some((seq, cancellation.clone()));
         let state_tx = self.state_tx.clone();
         if let Err(error) = spawn_background(move || {
             let result = run_search_page_job(database_path, query, cursor, &cancellation);
@@ -1116,6 +1201,7 @@ impl DesktopApp {
             };
             let _ = state_tx.send(worker_state);
         }) {
+            self.search_cancellation = None;
             self.window.running = false;
             self.window.error = Some(error);
         }
@@ -1130,14 +1216,12 @@ impl DesktopApp {
         append: bool,
     ) {
         self.cancel_metadata();
+        self.cancel_image_search();
         let window = &mut self.window;
         window.running = true;
         window.error = None;
-        if let Some(cancellation) = self.search_cancellation.take() {
-            cancellation.cancel();
-        }
         let cancellation = QueryCancellation::default();
-        self.search_cancellation = Some(cancellation.clone());
+        self.search_cancellation = Some((seq, cancellation.clone()));
 
         let state_tx = self.state_tx.clone();
         if let Err(error) = spawn_background(move || {
@@ -1156,6 +1240,7 @@ impl DesktopApp {
             };
             let _ = state_tx.send(worker_state);
         }) {
+            self.search_cancellation = None;
             self.window.running = false;
             self.window.error = Some(error);
         }
@@ -1163,15 +1248,14 @@ impl DesktopApp {
 
     fn refresh_current_search(&mut self) {
         self.cancel_metadata();
+        self.cancel_image_search();
         let window = &mut self.window;
         let service = SearchService::new(Database::new(&window.config.database_path));
         let seq = window.search_seq;
-        let limit = window.search_result_limit();
+        let limit = window.take_search_refresh_limit();
         let refresh = window.search_refresh();
         let cancellation = QueryCancellation::default();
-        if let Some(previous) = self.search_cancellation.replace(cancellation.clone()) {
-            previous.cancel();
-        }
+        self.search_cancellation = Some((seq, cancellation.clone()));
         let state_tx = self.state_tx.clone();
         window.running = true;
         if let Err(error) = spawn_background(move || {
@@ -1179,9 +1263,19 @@ impl DesktopApp {
                 .map_err(|error| error.to_string());
             let _ = state_tx.send(WorkerState::SearchRefreshed { seq, result });
         }) {
+            self.search_cancellation = None;
             window.running = false;
             window.log.push(error);
         }
+    }
+
+    fn cancel_image_search(&mut self) -> bool {
+        self.search_cancellation
+            .take()
+            .is_some_and(|(seq, cancellation)| {
+                cancellation.cancel();
+                seq == self.window.search_seq
+            })
     }
 
     fn start_tag_suggestions(&mut self, database_path: String, query: String) {
@@ -1191,6 +1285,7 @@ impl DesktopApp {
                 database_path,
                 query,
                 kind: SuggestionKind::Tag,
+                credit_generation: 0,
             },
         );
     }
@@ -1202,6 +1297,7 @@ impl DesktopApp {
                 database_path,
                 query,
                 kind: SuggestionKind::Actor,
+                credit_generation: self.window.credit_suggestion_generation,
             },
         );
     }
@@ -1213,6 +1309,7 @@ impl DesktopApp {
                 database_path,
                 query,
                 kind: SuggestionKind::Category,
+                credit_generation: 0,
             },
         );
     }
@@ -1224,6 +1321,7 @@ impl DesktopApp {
                 database_path,
                 query,
                 kind: SuggestionKind::Studio,
+                credit_generation: 0,
             },
         );
     }
@@ -1235,6 +1333,7 @@ impl DesktopApp {
                 database_path,
                 query,
                 kind: SuggestionKind::Creator,
+                credit_generation: self.window.credit_suggestion_generation,
             },
         );
     }
@@ -1312,7 +1411,7 @@ impl DesktopApp {
         self.window.running = true;
         self.window.error = None;
         if let Err(error) = spawn_background(move || {
-            let result = Database::new(&database_path)
+            let result = SearchService::new(Database::new(&database_path))
                 .set_page_rating(page_id, rating)
                 .map_err(|error| error.to_string());
             let _ = state_tx.send(WorkerState::PageRatingUpdated {
@@ -1684,6 +1783,7 @@ impl DesktopApp {
                 }
                 WorkerState::SearchRefreshed { seq, result } => {
                     if seq == self.window.search_seq {
+                        self.search_cancellation = None;
                         self.window.running = false;
                         match result {
                             Ok(page) => self.window.apply_search_refresh(page),
@@ -1701,6 +1801,7 @@ impl DesktopApp {
                 } => {
                     let w = &mut self.window;
                     if w.search_seq == seq {
+                        self.search_cancellation = None;
                         w.running = false;
                         match result {
                             Ok(page) => {
@@ -1733,9 +1834,18 @@ impl DesktopApp {
                     let w = &mut self.window;
                     w.set_tag_suggestions(&query, results);
                 }
-                WorkerState::ActorSuggestions { query, results } => {
+                WorkerState::ActorSuggestions {
+                    database_path,
+                    generation,
+                    query,
+                    results,
+                } => {
                     let w = &mut self.window;
-                    w.set_actor_suggestions(&query, results);
+                    if database_path == w.config.database_path
+                        && generation == w.credit_suggestion_generation
+                    {
+                        w.set_actor_suggestions(&query, results);
+                    }
                 }
                 WorkerState::CategorySuggestions { query, results } => {
                     let w = &mut self.window;
@@ -1747,11 +1857,14 @@ impl DesktopApp {
                 }
                 WorkerState::CreatorSuggestions {
                     database_path,
+                    generation,
                     query,
                     results,
                 } => {
-                    self.window
-                        .set_creator_suggestions(&database_path, &query, results);
+                    if generation == self.window.credit_suggestion_generation {
+                        self.window
+                            .set_creator_suggestions(&database_path, &query, results);
+                    }
                 }
                 WorkerState::TorrentFacetSuggestions {
                     database_path,
@@ -1932,6 +2045,9 @@ impl DesktopApp {
                     allow_downloads,
                     rotate,
                 } => self.set_agent_access(enabled, allow_downloads, rotate),
+                UiCommand::SetAgentLibraryEditPermission { allowed } => {
+                    self.set_agent_library_edit_permission(allowed);
+                }
                 UiCommand::ApplyConfiguration { document, expected } => self
                     .start_full_configuration(
                         Some((document, expected)),
@@ -1949,9 +2065,10 @@ impl DesktopApp {
                     {
                         self.window.begin_storage_settings();
                         let current = self.window.config.clone();
+                        let extensions = self.window.extensions.clone();
                         let tx = self.state_tx.clone();
                         if let Err(error) = spawn_background(move || {
-                            let result = crate::scraper::extensions::manager::global_manager()
+                            let result = extensions
                                 .switch_and_save(&id, &version, &current, AppConfig::config_path())
                                 .map_err(|e| e.to_string());
                             let _ = tx.send(WorkerState::ExtensionVersionSwitched(result));
@@ -1968,15 +2085,11 @@ impl DesktopApp {
                 UiCommand::StoreSettingSecret { target, value } => {
                     let tx = self.state_tx.clone();
                     let rejected_target = target.clone();
+                    let extension_root = self.window.extensions.root().to_owned();
                     if let Err(error) = spawn_background(move || {
-                        let result =
-                            crate::scraper::extensions::settings::SettingsCatalog::installed()
-                                .store_secret(
-                                    &target,
-                                    &value,
-                                    &crate::secure_store::SystemSecretStore,
-                                )
-                                .map_err(|e| e.to_string());
+                        let result = SettingsCatalog::discover(&extension_root)
+                            .store_secret(&target, &value, &crate::secure_store::SystemSecretStore)
+                            .map_err(|e| e.to_string());
                         let _ = tx.send(WorkerState::SettingSecretStored { target, result });
                     }) {
                         self.window
@@ -2072,6 +2185,7 @@ impl DesktopApp {
                             database_path,
                             query,
                             kind,
+                            credit_generation: 0,
                         },
                     );
                 }
@@ -2467,9 +2581,7 @@ impl DesktopApp {
         max_favorites_exclusive: Option<usize>,
     ) {
         self.cancel_metadata();
-        if let Some(cancellation) = self.search_cancellation.take() {
-            cancellation.cancel();
-        }
+        self.cancel_image_search();
         let state_tx = self.state_tx.clone();
         if let Err(error) = spawn_background(move || {
             let result = Database::new(database_path).get_date_group_page_for_scope(
@@ -2567,6 +2679,8 @@ enum WorkerState {
         results: Vec<String>,
     },
     ActorSuggestions {
+        database_path: String,
+        generation: u64,
         query: String,
         results: Vec<String>,
     },
@@ -2580,6 +2694,7 @@ enum WorkerState {
     },
     CreatorSuggestions {
         database_path: String,
+        generation: u64,
         query: String,
         results: Vec<String>,
     },
@@ -3404,9 +3519,20 @@ mod sql_query_tests {
 mod startup_ui_tests {
     use super::*;
 
+    mod agent_edits;
     mod torrent_queue;
 
     fn test_app(configured: bool) -> (DesktopApp, tempfile::TempDir, egui::Context) {
+        test_app_with_registry(
+            configured,
+            crate::scraper::ScraperRegistry::with_public_scrapers(),
+        )
+    }
+
+    fn test_app_with_registry(
+        configured: bool,
+        registry: crate::scraper::ScraperRegistry,
+    ) -> (DesktopApp, tempfile::TempDir, egui::Context) {
         let root = tempfile::tempdir().unwrap();
         let config = AppConfig {
             clipboard_listener_enabled: false,
@@ -3420,9 +3546,57 @@ mod startup_ui_tests {
             ..AppConfig::default()
         };
         let context = egui::Context::default();
-        let mut app = DesktopApp::new(config, context.clone());
+        let mut app = DesktopApp::new(config, context.clone(), root.path(), registry);
         app.agent_profile = root.path().join("app-config.json");
         (app, root, context)
+    }
+
+    #[test]
+    fn isolated_ui_and_queue_leave_installed_plugin_discovery_to_production() {
+        use crate::scraper::{global_registry, global_registry_initialized};
+
+        const CHILD: &str = "ARCHIVESIFT_TEST_REGISTRY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(!global_registry_initialized());
+            let (mut app, _root, ctx) = test_app(false);
+            let queue = UrlQueueService::try_new().unwrap();
+            for registry in [
+                app.window.extensions.snapshot(),
+                app.queue_service.registry(),
+                queue.registry(),
+            ] {
+                assert_eq!(registry.list_site_keys(), ["demo-site"]);
+                assert!(registry.extension_statuses().is_empty());
+            }
+            let size = egui::vec2(740.0, 620.0);
+            let output = render(&mut app, &ctx, size, Vec::new());
+            let output = click_label_at_size(&mut app, &ctx, &output, "Search", size);
+            let menu = click_label_at_size(&mut app, &ctx, &output, "All sites", size);
+            assert_labels(&menu, &["demo-site"]);
+            assert!(!global_registry_initialized());
+            let installed = global_registry().snapshot();
+            assert_eq!(installed.extension_statuses().len(), 1);
+            assert!(!installed.extension_statuses()[0].loaded);
+            return;
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        let package = profile.path().join("invalid-fixture");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(package.join("plugin.json"), "{}").unwrap();
+        let test_module = module_path!().split_once("::").unwrap().1;
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{test_module}::isolated_ui_and_queue_leave_installed_plugin_discovery_to_production")])
+            .env(CHILD, "1")
+            .env("ARCHIVESIFT_PLUGIN_DIR", profile.path())
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && output.contains("1 passed"),
+            "{output}\n{}",
+            String::from_utf8_lossy(&result.stderr),
+        );
     }
 
     #[test]
@@ -3473,6 +3647,8 @@ mod startup_ui_tests {
                 ..AppConfig::default()
             },
             egui::Context::default(),
+            root.path(),
+            crate::scraper::ScraperRegistry::with_public_scrapers(),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -3533,6 +3709,7 @@ mod startup_ui_tests {
         let service = Arc::clone(app.agent_session.as_ref().unwrap().service());
         assert!(service.enabled());
         assert!(!service.allow_downloads());
+        assert!(!service.allow_library_edits());
         let output = render(&mut app, &context, egui::vec2(1900.0, 1400.0), Vec::new());
         let output = click_label(
             &mut app,
@@ -3541,6 +3718,35 @@ mod startup_ui_tests {
             "Allow queue changes and downloads",
         );
         assert!(service.allow_downloads());
+        assert!(!service.allow_library_edits());
+        let output = click_label(
+            &mut app,
+            &context,
+            &output,
+            "Allow rating and download-mark edits",
+        );
+        assert!(service.allow_library_edits());
+        let output = click_label(
+            &mut app,
+            &context,
+            &output,
+            "Allow queue changes and downloads",
+        );
+        assert!(!service.allow_downloads());
+        assert!(service.allow_library_edits());
+        let _ = click_label(&mut app, &context, &output, "Create new token");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.agent_starting {
+            app.poll_agent_access();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!service.enabled());
+        assert!(!service.allow_library_edits());
+        let service = Arc::clone(app.agent_session.as_ref().unwrap().service());
+        assert!(service.enabled());
+        assert!(!service.allow_library_edits());
+        let output = render(&mut app, &context, egui::vec2(1900.0, 1400.0), Vec::new());
         let _ = click_label(
             &mut app,
             &context,
@@ -3552,6 +3758,10 @@ mod startup_ui_tests {
         assert!(serde_json::to_value(&app.window.config)
             .unwrap()
             .get("agent_access_enabled")
+            .is_none());
+        assert!(serde_json::to_value(&app.window.config)
+            .unwrap()
+            .get("library_edits")
             .is_none());
         let mut document = serde_json::to_value(&app.window.config).unwrap();
         document["agent_access_enabled"] = true.into();
@@ -3582,9 +3792,13 @@ mod startup_ui_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let service = Arc::clone(app.agent_session.as_ref().unwrap().service());
+        app.set_agent_library_edit_permission(true);
+        assert!(service.allow_library_edits());
         app.window.config.database_path = "different-library.sqlite3".into();
         app.poll_agent_access();
         assert!(!service.enabled());
+        assert!(!service.allow_library_edits());
+        assert!(!app.window.agent_access.library_edits);
         assert!(app.agent_session.is_none());
     }
 
@@ -3763,6 +3977,10 @@ mod startup_ui_tests {
                     crate::scraper::ScraperRegistry::with_public_scrapers(),
                     root.path().join("queue.sqlite3"),
                 )),
+                extensions: test_extensions(
+                    root.path(),
+                    crate::scraper::ScraperRegistry::with_public_scrapers(),
+                ),
                 database_exists: false,
                 warning: None,
             }))
@@ -4697,6 +4915,96 @@ mod startup_ui_tests {
     }
 
     #[test]
+    fn narrow_image_source_picker_applies_a_source_after_scrolling() {
+        use crate::scraper::{ContentScraper, ScraperRegistry};
+
+        struct Source(String);
+
+        impl ContentScraper for Source {
+            fn site_key(&self) -> &str {
+                &self.0
+            }
+
+            fn supports_url(&self, _url: &str) -> bool {
+                false
+            }
+
+            fn scrape_content<'a>(
+                &'a self,
+                _url: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = AppResult<crate::models::ScrapedItem>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async { Err("Source picker fixture cannot scrape".into()) })
+            }
+        }
+
+        let mut registry = ScraperRegistry::with_public_scrapers();
+        for index in 0..48 {
+            registry.register(Box::new(Source(format!("fixture-source-{index:02}"))));
+        }
+        let (mut app, _root, ctx) = test_app_with_registry(false, registry);
+        let size = egui::vec2(740.0, 620.0);
+        let output = render(&mut app, &ctx, size, Vec::new());
+        let output = click_label_at_size(&mut app, &ctx, &output, "Search", size);
+        let menu = click_label_at_size(&mut app, &ctx, &output, "All sites", size);
+        let labels = rendered_text(&menu);
+        let target = "fixture-source-47";
+        assert!(!labels.iter().any(|(label, _)| label == target));
+        let scroll_position = labels
+            .iter()
+            .find(|(label, _)| label == "demo-site")
+            .unwrap()
+            .1
+            .center();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let menu = loop {
+            let menu = render(
+                &mut app,
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(scroll_position),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -180.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            if rendered_text(&menu)
+                .iter()
+                .any(|(label, _)| label == target)
+            {
+                break render(&mut app, &ctx, size, Vec::new());
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "could not scroll to {target}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        };
+        let draft = click_label_at_size(&mut app, &ctx, &menu, target, size);
+        let labels = rendered_text(&draft);
+        assert!(labels.iter().any(|(label, _)| label == target));
+        let apply = labels
+            .iter()
+            .find(|(label, _)| label == "Apply filters")
+            .unwrap()
+            .1;
+        assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(apply));
+        assert!(!labels
+            .iter()
+            .any(|(label, _)| label == "Site fixture-source-47 ×"));
+        let output = click_label_at_size(&mut app, &ctx, &draft, "Apply filters", size);
+        assert_labels(&output, &["Site fixture-source-47 ×"]);
+    }
+
+    #[test]
     fn image_search_selects_knife_group_and_registered_sites_without_saved_pages() {
         use crate::models::{MetadataAttribute, ScrapedImage, ScrapedItem};
 
@@ -4743,67 +5051,53 @@ mod startup_ui_tests {
         let output = wait_for_label(&mut app, &context, size, "Knives (group)");
         let output = click_label(&mut app, &context, &output, "Knives (group)");
         click_label(&mut app, &context, &output, "Apply filters");
-        let mut output = wait_for_label(&mut app, &context, size, "Results (1)");
+        let output = wait_for_label(&mut app, &context, size, "Results (1)");
         assert_labels(&output, &["Group Knives ×"]);
 
-        let expected = std::env::var("ARCHIVESIFT_VERIFY_SEARCH_SITES").unwrap_or_else(|_| {
-            crate::scraper::ScraperRegistry::with_public_scrapers()
-                .list_site_keys()
-                .join(",")
-        });
-        let mut selected = "Knives (group)";
-        for site in expected.split(',') {
-            let selector_pos = rendered_text(&output)
-                .into_iter()
-                .find(|(label, _)| label == selected)
-                .unwrap()
-                .1
-                .left_bottom();
-            let mut menu = click_label(&mut app, &context, &output, selected);
-            let scroll_pos = selector_pos + egui::vec2(12.0, 45.0);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut delta = 600.0;
-            while !rendered_text(&menu).iter().any(|(label, _)| label == site)
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(std::time::Duration::from_millis(16));
-                menu = render(
-                    &mut app,
-                    &context,
-                    size,
-                    vec![
-                        egui::Event::PointerMoved(scroll_pos),
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: egui::vec2(0.0, delta),
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                );
-                delta = -110.0;
-            }
-            // Let the reopened or scrolled popup lay out its hit targets before clicking.
-            let menu = render(&mut app, &context, size, Vec::new());
-            assert_labels(&menu, &[site]);
-            let draft = click_label(&mut app, &context, &menu, site);
-            output = click_label(&mut app, &context, &draft, "Apply filters");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while app.window.running {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "search for {site} did not complete"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                output = render(&mut app, &context, size, Vec::new());
-            }
-            let SearchRefresh::Query(query) = app.window.search_refresh() else {
-                panic!("expected an image search")
-            };
-            assert_eq!(query.site_key.as_deref(), Some(site));
-            assert!(query.catalog_profile.is_none());
-            selected = site;
-            println!("Search can select {site}");
+        let selector = rendered_text(&output)
+            .into_iter()
+            .find(|(label, _)| label == "Knives (group)")
+            .unwrap()
+            .1;
+        let mut menu = click_label(&mut app, &context, &output, "Knives (group)");
+        let scroll_position = selector.left_bottom() + egui::vec2(12.0, 45.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut delta = 600.0;
+        while !rendered_text(&menu)
+            .iter()
+            .any(|(label, _)| label == "demo-site")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "demo-site is missing from the source menu"
+            );
+            menu = render(
+                &mut app,
+                &context,
+                size,
+                vec![
+                    egui::Event::PointerMoved(scroll_position),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, delta),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            delta = -110.0;
+            std::thread::sleep(std::time::Duration::from_millis(16));
         }
+        let menu = render(&mut app, &context, size, Vec::new());
+        let draft = click_label(&mut app, &context, &menu, "demo-site");
+        assert_labels(&draft, &["Apply filters", "Group Knives ×"]);
+        click_label(&mut app, &context, &draft, "Apply filters");
+        let output = wait_for_label(&mut app, &context, size, "Reset filters");
+        assert_labels(&output, &["Site demo-site ×"]);
+        let SearchRefresh::Query(query) = app.window.search_refresh() else {
+            panic!("expected an image search")
+        };
+        assert_eq!(query.site_key.as_deref(), Some("demo-site"));
+        assert!(query.catalog_profile.is_none());
     }
 
     fn wait_for_label(

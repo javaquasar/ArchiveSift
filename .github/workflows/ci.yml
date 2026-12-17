@@ -18,6 +18,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install native UI build dependencies
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libx11-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: Isolate the installed plugin profile
+        shell: pwsh
+        run: |
+          $pluginDir = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "archivesift-test-plugins")).FullName
+          "ARCHIVESIFT_PLUGIN_DIR=$pluginDir" >> $env:GITHUB_ENV
       - name: Build extension fixtures and verify the signed package manager on Linux
         run: |
           python scripts/test_extensions.py --prepare-only
@@ -27,6 +32,10 @@ jobs:
           cargo test --locked --lib manager::tests --jobs 1
       - name: Torrent library integration tests on Linux
         run: cargo test --locked --test torrent_library
+      - name: Source and queue isolation
+        run: |
+          cargo test --locked --lib --jobs 1 -- isolated_ui_and_queue_leave_installed_plugin_discovery_to_production both_searches_offer_historical_sites image_search_selects_knife_group narrow_image_source_picker url_queue
+          cargo test --locked --test wasm_demo_site --jobs 1
       - name: Torrent metadata export and attachment integration tests
         run: cargo test --locked --test torrent_description --test attachments --test preview_upgrade
       - name: Source-filtered date browsing
@@ -35,12 +44,20 @@ jobs:
         run: cargo test --locked --test creator_search && cargo test --locked --lib creator
       - name: Adaptive search and lightweight torrent list regression tests
         run: cargo test --locked --test search_optimizations
+      - name: Public library API and pagination example
+        run: |
+          cargo test --locked --test public_library_api --jobs 1
+          cargo test --locked --doc -p archive-sift --jobs 1
+      - name: Offline metadata replay through installed extensions
+        run: cargo test --locked --test metadata_refresh && cargo test --locked --lib metadata_refresh
       - name: Local agent access and real MCP stdio adapter tests
         run: cargo test --locked --test agent_control && cargo test --locked --lib agent
       - name: PeerLume durable handoff and native control CLI contract
         run: cargo test --locked --test peerlume_control --jobs 1 && cargo test --locked --lib peerlume --jobs 1
       - name: Recovery, path validation and headless card editor tests
         run: cargo test --locked --lib torrent
+      - name: Firefox toolbar workflow tests
+        run: node --test browser/firefox/background.test.js
       - name: Configuration validation and completion integration tests
         run: cargo test --locked --test configuration
       - name: Headless JSON editor and full configuration apply tests
@@ -56,6 +73,11 @@ jobs:
           components: rustfmt
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - name: Isolate the installed plugin profile
+        shell: pwsh
+        run: |
+          $pluginDir = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "archivesift-test-plugins")).FullName
+          "ARCHIVESIFT_PLUGIN_DIR=$pluginDir" >> $env:GITHUB_ENV
       - run: cargo fmt --all -- --check
       - name: Build fixture plugins and production demo WASM module
         run: python scripts/test_extensions.py --prepare-only
@@ -63,12 +85,27 @@ jobs:
         run: cargo test --locked --workspace --jobs 1
       - name: Release build
         run: cargo build --locked --release --bins --jobs 1
-      - name: Upload Windows executable
+      - name: Stage Windows distribution
+        run: python scripts/windows_artifact.py --stage target/archive-sift-windows
+      - name: Upload Windows distribution
         uses: actions/upload-artifact@v7
         with:
           name: archive-sift-windows
-          path: |
-            target/release/archive-sift.exe
-            target/release/archive-sift-mcp.exe
-            docs/AGENT_CONTROL.md
+          path: target/archive-sift-windows/
           if-no-files-found: error
+      - name: Download the published workflow artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: archive-sift-windows
+          path: target/archive-sift-windows-extracted
+      - name: Verify the extracted distribution
+        shell: pwsh
+        run: |
+          python scripts/windows_artifact.py --verify target/archive-sift-windows-extracted
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -EQ 'archive-sift' | Select-Object -ExpandProperty version
+          $reported = & './target/archive-sift-windows-extracted/archive-sift-mcp.exe' --version
+          if ($LASTEXITCODE -ne 0 -or $reported -notlike "archive-sift-mcp $version MCP *") {
+            throw "Unexpected version from the bundled MCP adapter: $reported"
+          }

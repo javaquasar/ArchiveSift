@@ -2,6 +2,42 @@ use super::*;
 use std::io::{BufReader, Cursor};
 
 #[test]
+fn committed_library_changes_coalesce_by_field_and_fall_back_to_a_reload() {
+    let mut pending = LibraryChanges::default();
+    for rating in [Some(1), Some(5), None] {
+        pending.record(LibraryEdit::Rating { page_id: 1, rating });
+    }
+    pending.record(LibraryEdit::Downloaded {
+        page_id: 1,
+        is_downloaded: true,
+    });
+    assert_eq!(pending.ratings, BTreeMap::from([(1, None)]));
+    assert_eq!(pending.download_marks, BTreeMap::from([(1, true)]));
+    for page_id in 2..LIBRARY_CHANGE_LIMIT as i64 {
+        pending.record(LibraryEdit::Rating {
+            page_id,
+            rating: Some(5),
+        });
+    }
+    assert!(!pending.overflowed);
+    pending.record(LibraryEdit::Downloaded {
+        page_id: 2,
+        is_downloaded: false,
+    });
+    assert!(pending.overflowed);
+    assert!(pending.ratings.is_empty());
+    assert!(pending.download_marks.is_empty());
+    pending.record(LibraryEdit::Rating {
+        page_id: 3,
+        rating: None,
+    });
+    assert!(pending.ratings.is_empty());
+    assert!(!pending.is_empty());
+    assert!(std::mem::take(&mut pending).overflowed);
+    assert!(pending.is_empty());
+}
+
+#[test]
 fn active_requests_are_bounded_and_revocation_cancels_registered_queries() {
     let root = tempfile::tempdir().unwrap();
     let queue = Arc::new(UrlQueueService::with_registry_and_queue_path(

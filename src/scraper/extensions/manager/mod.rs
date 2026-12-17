@@ -266,6 +266,9 @@ impl ExtensionManager {
     pub fn snapshot(&self) -> ScraperRegistry {
         self.provider.snapshot()
     }
+    pub(crate) fn provider(&self) -> &RegistryProvider {
+        &self.provider
+    }
     pub fn prepare(&self, path: &Path) -> AppResult<PreparedPackage> {
         self.prepare_bytes(bounded_read(
             path,

@@ -4,6 +4,12 @@ Search has separate Images and Torrents modes. Torrent cards include attachment-
 pages, so a missing poster does not hide a release. The torrent list supports text,
 source, studio, year, tag and category filters, with 40 cards per page.
 
+The stars on a card rate the whole release. Use the rating order and minimum
+score controls beside the search bar. The manual **Downloaded** checkbox
+records your own status. **Not downloaded** selects cards with that flag clear.
+**Missing .torrent** checks for a usable local torrent file. Both filters can
+be active together.
+
 New torrent pages use the following layout, relative to the configured effective
 download folder (including its optional subfolder):
 
@@ -98,6 +104,25 @@ Reprocessing a legacy card writes `description.txt` next to its existing torrent
 magnet, without moving the assets. The tracked export is included when the user later
 confirms organization into a studio folder.
 
+## Refresh metadata from saved pages
+
+Open **Search → Torrents → Reparse metadata** for the selected card or all
+matches for the applied filters, including results on other pages. Choose
+**Missing actors** to narrow the selection, select the fields to review and
+click **Preview saved pages**. The report shows proposed actors, directors,
+tags or categories, the parser version and any exclusions. Clear a card or
+field before applying.
+
+The installed compatible WASM parser replays saved HTML locally. Pages without
+a usable capture and parsers that require another response appear in the report.
+Apply fills only empty fields and respects manual removals. A change to the
+card, capture, parser or its effective settings requires a fresh preview.
+
+Use **Stop** to pause after the current card. On reopening the same library,
+open **Saved jobs** to resume or discard the batch. **Retry failed** generates a
+fresh preview for stale items and retries cards that were busy. Committed
+changes survive both Stop and Discard.
+
 ## Transfer and recovery
 
 ```mermaid
@@ -139,8 +164,9 @@ Path traversal and symbolic links outside the archive are rejected.
 
 ## Validation
 
-The list uses `search_torrent_summaries`: count, ordered IDs and a summary batch
-are three SQL queries, independent of the number of cards returned. Descriptions,
+The list uses `SearchService::search_torrent_summaries` to select an exact total
+and ordered IDs in one SQLite snapshot, then load the returned summaries as a batch.
+Descriptions,
 image paths and attachment details are loaded only for the selected card in a
 background job. The full `search_torrents` API batches headers, page attributes,
 images and attachments into four queries after selecting IDs, rather than four

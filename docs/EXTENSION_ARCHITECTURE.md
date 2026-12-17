@@ -198,6 +198,19 @@ Listing operations do not retain this unused copy. Images and metadata are
 converted to existing application models; SQLite and directory layout are shared
 with the built-in pipeline.
 
+## Offline replay of saved torrent pages
+
+Metadata refresh runs an enabled WASM component against the saved HTML for its
+original content URL. The host checks the route and serves the archive as the
+first content response. A parser that requests a second response receives an
+offline replay failure. Native process adapters use the normal scraping workflow.
+
+The review journal stores URL, capture and settings digests along with the
+component version and module digest. Applying a reviewed item rechecks those
+fingerprints and the card revision before filling approved empty fields.
+The [torrent guide](TORRENT_LIBRARY.md#refresh-metadata-from-saved-pages)
+describes the desktop workflow. The scraper API and WIT contract remain at v1.
+
 ## Content attachments without changing API 1.0
 
 When an adapter recognizes a torrent release but the source hides its download

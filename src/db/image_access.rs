@@ -4,6 +4,7 @@ use rusqlite::{params, Connection};
 use url::Url;
 
 use crate::image_access::{public_image_origin, ImageAccessIssue};
+use crate::services::image_viewers::ImageViewer;
 use crate::AppResult;
 
 use super::Database;
@@ -42,12 +43,87 @@ pub(super) fn initialize(connection: &Connection) -> AppResult<()> {
          ) WITHOUT ROWID;
 
          CREATE INDEX IF NOT EXISTS idx_image_access_issues_origin
-             ON image_access_issues(extension_id, origin, page_id);",
+             ON image_access_issues(extension_id, origin, page_id);
+
+         CREATE TABLE IF NOT EXISTS deferred_image_viewers (
+             page_id INTEGER NOT NULL REFERENCES source_pages(id) ON DELETE CASCADE,
+             extension_id TEXT NOT NULL,
+             url TEXT NOT NULL,
+             sort_order INTEGER NOT NULL,
+             section TEXT,
+             preview_url TEXT,
+             original_url TEXT,
+             PRIMARY KEY (page_id, extension_id, url)
+         ) WITHOUT ROWID;",
     )?;
     Ok(())
 }
 
 impl Database {
+    pub(crate) fn stage_image_viewers(
+        &self,
+        page_id: i64,
+        extension_id: &str,
+        viewers: &[ImageViewer],
+    ) -> AppResult<Vec<(ImageViewer, Option<String>)>> {
+        let mut connection = self.writer_connection()?;
+        let transaction = connection.transaction()?;
+        {
+            let mut upsert = transaction.prepare_cached(
+                "INSERT INTO deferred_image_viewers(page_id, extension_id, url, sort_order, section, preview_url)
+                 VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(page_id,extension_id,url) DO UPDATE SET
+                   sort_order=excluded.sort_order, section=excluded.section,
+                   original_url=CASE WHEN preview_url IS excluded.preview_url THEN original_url ELSE NULL END,
+                   preview_url=excluded.preview_url",
+            )?;
+            for viewer in viewers {
+                upsert.execute(params![
+                    page_id,
+                    extension_id,
+                    viewer.url,
+                    viewer.sort_order,
+                    viewer.section,
+                    viewer.preview_url
+                ])?;
+            }
+        }
+        let staged = transaction.prepare_cached(
+            "SELECT url, sort_order, section, preview_url, original_url FROM deferred_image_viewers
+             WHERE page_id=?1 AND extension_id=?2 ORDER BY sort_order, url LIMIT 5000",
+        )?.query_map(params![page_id, extension_id], |row| {
+            Ok((ImageViewer {
+                url: row.get(0)?, sort_order: row.get(1)?, section: row.get(2)?, preview_url: row.get(3)?,
+            }, row.get(4)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        transaction.commit()?;
+        Ok(staged)
+    }
+
+    pub(crate) fn save_resolved_image_viewers(
+        &self,
+        page_id: i64,
+        extension_id: &str,
+        resolutions: &[(ImageViewer, String)],
+    ) -> AppResult<()> {
+        if resolutions.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.writer_connection()?;
+        let transaction = connection.transaction()?;
+        {
+            let mut save = transaction.prepare_cached(
+                "UPDATE deferred_image_viewers SET original_url=?4
+                 WHERE page_id=?1 AND extension_id=?2 AND url=?3",
+            )?;
+            for (viewer, original) in resolutions {
+                save.execute(params![page_id, extension_id, viewer.url, original])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn seed_legacy_image_access(
         &self,
         registry: &crate::scraper::ScraperRegistry,

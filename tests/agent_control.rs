@@ -1,6 +1,6 @@
 use archive_sift::{
     agent_control::{
-        adapter::McpState,
+        adapter::{McpState, MCP_PROTOCOL},
         specs,
         transport::{self, AgentSession},
         wire::{
@@ -8,20 +8,43 @@ use archive_sift::{
         },
     },
     app::AppConfig,
-    db::Database,
-    models::{MetadataAttribute, ScrapedImage, ScrapedItem},
+    db::{Database, QueryCancellation},
+    models::{
+        MetadataAttribute, RatingOptions, RatingSort, ScrapedImage, ScrapedItem, SearchQuery,
+        TorrentQuery,
+    },
     scraper::ScraperRegistry,
-    services::UrlQueueService,
+    services::{SearchService, UrlQueueService},
     ui::UiLog,
 };
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::Arc,
 };
+
+#[path = "support/search_fixture.rs"]
+mod search_fixture;
+
+const TOOL_NAMES: [&str; 12] = [
+    "archivesift_status",
+    "archivesift_extensions",
+    "archivesift_search_images",
+    "archivesift_search_torrents",
+    "archivesift_torrent_details",
+    "archivesift_queue_status",
+    "archivesift_queue_add",
+    "archivesift_queue_pause",
+    "archivesift_queue_resume",
+    "archivesift_queue_retry",
+    "archivesift_set_page_rating",
+    "archivesift_set_torrent_downloaded",
+];
+const SET_RATING: &str = "archivesift_set_page_rating";
+const SET_DOWNLOADED: &str = "archivesift_set_torrent_downloaded";
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -118,6 +141,101 @@ impl Fixture {
     }
 }
 
+struct McpStdio {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    id: u64,
+}
+
+impl McpStdio {
+    fn start(fixture: &Fixture, token: &str, protocol: &str) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_archive-sift-mcp"))
+            .arg("--config")
+            .arg(&fixture.profile)
+            .env("ARCHIVESIFT_CONTROL_TOKEN", token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut client = Self {
+            child,
+            stdin,
+            stdout,
+            id: 0,
+        };
+        let initialize = client.request("initialize", json!({
+            "protocolVersion":protocol,"capabilities":{},"clientInfo":{"name":"fixture","version":"1"}
+        }));
+        assert_eq!(initialize["result"]["protocolVersion"], protocol);
+        client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        client
+    }
+
+    fn send(&mut self, message: Value) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}));
+        let mut line = String::new();
+        assert!(
+            self.stdout.read_line(&mut line).unwrap() > 0,
+            "missing response to {method}"
+        );
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply["id"], self.id);
+        reply
+    }
+
+    fn call_raw(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name":name,"arguments":arguments}))
+    }
+
+    fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let mut reply = self.call_raw(name, arguments);
+        let result = &mut reply["result"];
+        assert_eq!(result["isError"], false, "{name} failed: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let structured = serde_json::from_str::<Value>(text).unwrap();
+        assert!(text.len() < MAX_RESPONSE_BYTES);
+        assert_eq!(structured, result["structuredContent"]);
+        result["structuredContent"].take()
+    }
+
+    fn finish(mut self) {
+        drop(self.stdin.take());
+        let mut trailing = String::new();
+        self.stdout.read_to_string(&mut trailing).unwrap();
+        assert!(self.child.wait().unwrap().success());
+        assert!(trailing.is_empty());
+        let mut errors = Vec::new();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut errors)
+            .unwrap();
+        assert!(errors.is_empty());
+    }
+}
+
+impl Drop for McpStdio {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 #[test]
 fn live_session_defaults_off_requires_a_token_and_never_exposes_secrets_or_paths() {
     let fixture = Fixture::new();
@@ -139,7 +257,7 @@ fn live_session_defaults_off_requires_a_token_and_never_exposes_secrets_or_paths
     let status = fixture.call(&token, "archivesift_status", json!({}));
     assert_eq!(
         status.result.as_ref().unwrap()["grants"],
-        json!({"read":true,"downloads":false})
+        json!({"read":true,"downloads":false,"library_edits":false})
     );
     let images = fixture.call(
         &token,
@@ -313,7 +431,13 @@ fn profile_lock_token_rotation_and_shutdown_prevent_stale_or_competing_sessions(
 
 #[test]
 fn schemas_and_mcp_lifecycle_reject_invalid_or_uninitialized_operations() {
-    assert_eq!(specs::tools().len(), 10);
+    assert_eq!(
+        specs::tools()
+            .iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>(),
+        TOOL_NAMES
+    );
     let mut state = McpState::default();
     let mut calls = 0;
     let mut invoke = |_: &str, _: Value| {
@@ -341,17 +465,20 @@ fn schemas_and_mcp_lifecycle_reject_invalid_or_uninitialized_operations() {
             &mut invoke
         )
         .is_none());
+    let response = state
+        .dispatch(
+            &json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
+            &mut invoke,
+        )
+        .unwrap();
     assert_eq!(
-        state
-            .dispatch(
-                &json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
-                &mut invoke
-            )
-            .unwrap()["result"]["tools"]
+        response["result"]["tools"]
             .as_array()
             .unwrap()
-            .len(),
-        10
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        TOOL_NAMES
     );
     let invalid=state.dispatch(&json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"archivesift_queue_add","arguments":{"urls":[]}}}),&mut invoke).unwrap();
     assert_eq!(invalid["error"]["code"], -32602);
@@ -370,47 +497,613 @@ fn real_mcp_executable_uses_json_rpc_only_and_attaches_without_starting_an_engin
     let fixture = Fixture::new();
     let (session, token) = fixture.session();
     session.service().activate(false);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_archive-sift-mcp"))
-        .arg("--config")
-        .arg(&fixture.profile)
-        .env("ARCHIVESIFT_CONTROL_TOKEN", token.as_str())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let legacy_order = Database::new(&fixture.config.database_path)
+        .search_images(&SearchQuery::default())
         .unwrap();
-    let messages = [
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}),
-        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"archivesift_status"}}),
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"archivesift_queue_resume"}}),
-    ];
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        for message in messages {
-            writeln!(stdin, "{message}").unwrap();
+    for protocol in ["2025-06-18", MCP_PROTOCOL] {
+        let mut client = McpStdio::start(&fixture, &token, protocol);
+        let listed = client.request("tools/list", json!({}));
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            TOOL_NAMES
+        );
+        for (name, field, property_type) in [
+            (SET_RATING, "rating", json!(["integer", "null"])),
+            (SET_DOWNLOADED, "is_downloaded", json!("boolean")),
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let annotations = &tool["annotations"];
+            assert_eq!(annotations["readOnlyHint"], false);
+            assert_eq!(annotations["destructiveHint"], false);
+            assert_eq!(annotations["idempotentHint"], true);
+            assert_eq!(annotations["openWorldHint"], false);
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["required"], json!(["page_id", field]));
+            assert_eq!(
+                schema["properties"]["page_id"],
+                json!({"type":"integer","minimum":1})
+            );
+            assert_eq!(schema["properties"][field]["type"], property_type);
+            assert_eq!(schema["additionalProperties"], false);
+        }
+        let schema = |name| &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
+        for name in ["archivesift_search_images", "archivesift_search_torrents"] {
+            let schema = schema(name);
+            assert_eq!(schema["required"], json!([]));
+            let properties = &schema["properties"];
+            assert_eq!(properties["min_rating"]["type"], "integer");
+            assert_eq!(properties["min_rating"]["minimum"], 1);
+            assert_eq!(properties["min_rating"]["maximum"], 5);
+            assert_eq!(properties["rating_sort"]["type"], "string");
+            assert_eq!(
+                properties["rating_sort"]["enum"],
+                json!(["newest", "highest", "lowest"])
+            );
+            assert_eq!(properties["rating_sort"]["default"], "newest");
+        }
+        let torrent_properties = &schema("archivesift_search_torrents")["properties"];
+        assert_eq!(torrent_properties["not_downloaded_only"]["type"], "boolean");
+        assert_eq!(torrent_properties["not_downloaded_only"]["default"], false);
+        let image_properties = &schema("archivesift_search_images")["properties"];
+        assert_eq!(image_properties["limit"]["maximum"], 50);
+        let cursor = &image_properties["cursor"];
+        assert_eq!(
+            cursor["required"],
+            json!(["scraped_at", "page_id", "sort_order", "image_id"])
+        );
+        assert_eq!(
+            cursor["properties"]["rating_sort"]["enum"],
+            json!(["highest", "lowest"])
+        );
+        assert_eq!(
+            cursor["properties"]["page_rating"]["type"],
+            json!(["integer", "null"])
+        );
+        assert_eq!(cursor["properties"]["page_rating"]["minimum"], 1);
+        assert_eq!(cursor["properties"]["page_rating"]["maximum"], 5);
+        assert_eq!(cursor["additionalProperties"], false);
+
+        let status = client.call("archivesift_status", json!({}));
+        assert_eq!(status["application"], "ArchiveSift");
+        let refused = client.call_raw("archivesift_queue_resume", json!({}));
+        assert_eq!(refused["result"]["isError"], true);
+        let first = client.call(
+            "archivesift_search_images",
+            json!({"text":"Example","limit":1}),
+        );
+        let legacy = first["next_cursor"].as_object().unwrap();
+        assert_eq!(legacy.len(), 4);
+        for key in ["scraped_at", "page_id", "sort_order", "image_id"] {
+            assert!(legacy.contains_key(key));
+        }
+        assert!(first["items"][0].get("rating").unwrap().is_null());
+        let second = client.call(
+            "archivesift_search_images",
+            json!({
+                "text":"Example","limit":1,"cursor":first["next_cursor"]
+            }),
+        );
+        assert_eq!(first["items"][0]["image_id"], legacy_order[0].image_id);
+        assert_eq!(second["items"][0]["image_id"], legacy_order[1].image_id);
+        let serialized = serde_json::to_string(&json!([status, first, second])).unwrap();
+        assert!(!serialized.contains(token.as_str()));
+        assert!(!serialized.contains("test-fixture-private-value"));
+        assert!(!serialized.contains("library.sqlite3"));
+        client.finish();
+    }
+    assert_eq!(fixture.queue.snapshot_light().pending_total, 0);
+}
+
+fn assert_tool_error(client: &mut McpStdio, name: &str, arguments: Value, expected: ErrorCode) {
+    let response = client.call_raw(name, arguments);
+    let result = &response["result"];
+    assert_eq!(result["isError"], true, "{response}");
+    assert_eq!(
+        result["structuredContent"],
+        json!({
+            "error": {"code":expected,"message":expected.message()}
+        })
+    );
+    assert_eq!(
+        result["content"][0]["text"].as_str().unwrap(),
+        result["structuredContent"].to_string()
+    );
+}
+
+#[test]
+fn mcp_download_and_library_edit_permissions_are_independent_and_writes_are_retryable() {
+    for (downloads, library_edits) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fixture = Fixture::new();
+        let id = fixture.page_id;
+        let db = Database::new(&fixture.config.database_path);
+        let before = db.torrent_card(id).unwrap();
+        let (session, token) = fixture.session();
+        let service = session.service();
+        service.activate(downloads);
+        assert!(!service.allow_library_edits());
+        service.set_library_edit_permission(library_edits);
+        let mut client = McpStdio::start(&fixture, &token, MCP_PROTOCOL);
+        let status = client.call("archivesift_status", json!({}));
+        assert_eq!(
+            status["grants"],
+            json!({
+                "read":true,"downloads":downloads,"library_edits":library_edits
+            })
+        );
+        assert_eq!(
+            client.call("archivesift_search_torrents", json!({}))["total"],
+            1
+        );
+        if downloads {
+            assert_eq!(
+                client.call("archivesift_queue_pause", json!({}))["paused"],
+                true
+            );
+        } else {
+            assert_tool_error(
+                &mut client,
+                "archivesift_queue_pause",
+                json!({}),
+                ErrorCode::PermissionDenied,
+            );
+        }
+
+        for value in [Some(5), None, Some(4)] {
+            let args = json!({"page_id":id,"rating":value});
+            for _ in 0..2 {
+                if library_edits {
+                    assert_eq!(client.call(SET_RATING, args.clone()), args);
+                    assert_eq!(db.torrent_card(id).unwrap().rating, value);
+                } else {
+                    assert_tool_error(
+                        &mut client,
+                        SET_RATING,
+                        args.clone(),
+                        ErrorCode::PermissionDenied,
+                    );
+                }
+            }
+        }
+        for value in [true, false, true] {
+            let args = json!({"page_id":id,"is_downloaded":value});
+            for _ in 0..2 {
+                if library_edits {
+                    assert_eq!(client.call(SET_DOWNLOADED, args.clone()), args);
+                    assert_eq!(db.torrent_card(id).unwrap().is_downloaded, value);
+                } else {
+                    assert_tool_error(
+                        &mut client,
+                        SET_DOWNLOADED,
+                        args.clone(),
+                        ErrorCode::PermissionDenied,
+                    );
+                }
+            }
+        }
+        let persisted = Database::new(&fixture.config.database_path)
+            .torrent_card(id)
+            .unwrap();
+        assert_eq!(persisted.rating, library_edits.then_some(4));
+        assert_eq!(persisted.is_downloaded, library_edits);
+        assert_eq!(persisted.directory, before.directory);
+        assert_eq!(persisted.revision, before.revision);
+        assert_eq!(persisted.attachments.len(), before.attachments.len());
+        assert_eq!(fixture.queue.snapshot_light().pending_total, 0);
+        assert!(!service.take_processor_request());
+        client.finish();
+    }
+}
+
+#[test]
+fn mcp_rejects_bad_edit_targets_and_revokes_library_edits_on_disable_and_new_session() {
+    let fixture = Fixture::new();
+    let db = Database::new(&fixture.config.database_path);
+    let gallery = db
+        .upsert_scraped_item(&ScrapedItem {
+            site_key: "example".into(),
+            page_url: "https://example.test/gallery/one".into(),
+            title: "Gallery without a torrent".into(),
+            raw_html: String::new(),
+            images: vec![],
+            attributes: vec![],
+        })
+        .unwrap()
+        .page_id;
+    let id = fixture.page_id;
+    let (session, token) = fixture.session();
+    session.service().activate(true);
+    session.service().set_library_edit_permission(true);
+    let mut client = McpStdio::start(&fixture, &token, "2025-06-18");
+    for args in [
+        json!({"page_id": id}),
+        json!({"page_id": 0,"rating":5}),
+        json!({"page_id":-1,"rating":5}),
+        json!({"page_id":"1","rating":5}),
+        json!({"page_id":id,"rating":0}),
+        json!({"page_id":id,"rating":6}),
+        json!({"page_id":id,"rating":"4"}),
+        json!({"page_id":id,"rating":2.5}),
+    ] {
+        assert_invalid_arguments(&mut client, SET_RATING, args);
+    }
+    for args in [
+        json!({"page_id": id}),
+        json!({"page_id": id,"is_downloaded": null}),
+        json!({"page_id":0,"is_downloaded":true}),
+        json!({"page_id":-1,"is_downloaded":true}),
+        json!({"page_id":id,"is_downloaded":"true"}),
+        json!({"page_id":id,"is_downloaded":1}),
+    ] {
+        assert_invalid_arguments(&mut client, SET_DOWNLOADED, args);
+    }
+    assert_tool_error(
+        &mut client,
+        SET_RATING,
+        json!({"page_id":i64::MAX,"rating":5}),
+        ErrorCode::OperationFailed,
+    );
+    assert_tool_error(
+        &mut client,
+        SET_DOWNLOADED,
+        json!({"page_id":gallery,"is_downloaded":true}),
+        ErrorCode::OperationFailed,
+    );
+    assert_eq!(db.torrent_card(id).unwrap().rating, None);
+    assert!(!db.torrent_card(id).unwrap().is_downloaded);
+    let args = json!({"page_id":id,"rating":5});
+    assert_eq!(client.call(SET_RATING, args.clone()), args);
+
+    session.service().set_library_edit_permission(false);
+    assert_eq!(
+        client.call("archivesift_status", json!({}))["grants"],
+        json!({"read":true,"downloads":true,"library_edits":false})
+    );
+    assert_tool_error(
+        &mut client,
+        SET_RATING,
+        json!({"page_id":id,"rating":null}),
+        ErrorCode::PermissionDenied,
+    );
+    session.service().set_library_edit_permission(true);
+    session.service().disable();
+    assert!(!session.service().allow_library_edits());
+    assert_tool_error(&mut client, SET_RATING, args.clone(), ErrorCode::Disabled);
+    drop(session);
+
+    let (replacement, new_token) = fixture.session();
+    replacement.service().activate(true);
+    assert_tool_error(&mut client, SET_RATING, args, ErrorCode::Unauthorized);
+    client.finish();
+    let mut client = McpStdio::start(&fixture, &new_token, MCP_PROTOCOL);
+    assert!(!replacement.service().allow_library_edits());
+    assert_tool_error(
+        &mut client,
+        SET_RATING,
+        json!({"page_id":id,"rating":null}),
+        ErrorCode::PermissionDenied,
+    );
+    assert_eq!(db.torrent_card(id).unwrap().rating, Some(5));
+    client.finish();
+}
+
+fn seed_search_fixture(fixture: &Fixture) -> (Database, PathBuf, Vec<search_fixture::Card>) {
+    let path = PathBuf::from(&fixture.config.database_path);
+    let storage = fixture.config.effective_download_dir();
+    let db = Database::new(&path);
+    let records = search_fixture::seed_library(&db, &path, &storage, 42, 83, 2).unwrap();
+    (db, storage, records)
+}
+
+fn assert_invalid_arguments(client: &mut McpStdio, name: &str, arguments: Value) {
+    let response = client.call_raw(name, arguments);
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(response["error"]["message"], "Invalid tool arguments");
+    assert!(response.get("result").is_none());
+}
+
+#[test]
+fn rated_mcp_image_cursors_match_rust_across_ties_and_unrated_galleries() {
+    const TOOL: &str = "archivesift_search_images";
+    let fixture = Fixture::new();
+    let (db, _, _) = seed_search_fixture(&fixture);
+    let search = SearchService::new(db);
+    let (session, token) = fixture.session();
+    session.service().activate(false);
+    let mut client = McpStdio::start(&fixture, &token, MCP_PROTOCOL);
+    for sort in [RatingSort::Highest, RatingSort::Lowest] {
+        let query = SearchQuery {
+            text: "Common-catalog".into(),
+            rating: RatingOptions {
+                sort,
+                minimum: None,
+            },
+            ..Default::default()
+        };
+        let expected = search.search_images_page(&query, None, 500).unwrap().items;
+        assert!(expected
+            .windows(2)
+            .any(|rows| rows[0].page_id() == rows[1].page_id()));
+        assert!(expected.windows(2).any(|rows| {
+            rows[0].page.rating.is_some()
+                && rows[0].page.rating == rows[1].page.rating
+                && rows[0].page_id() != rows[1].page_id()
+        }));
+        assert!(expected.windows(2).any(|rows| {
+            rows[0].page.rating.is_none()
+                && rows[1].page.rating.is_none()
+                && rows[0].page_id() != rows[1].page_id()
+        }));
+
+        let mut args = json!({"text":query.text,"rating_sort":sort,"limit":7});
+        let mut returned = Vec::new();
+        let mut used_unrated_cursor = false;
+        loop {
+            let reply = client.call(TOOL, args.clone());
+            let rows = reply["items"].as_array().unwrap();
+            assert!(!rows.is_empty() && rows.len() <= 7);
+            for row in rows {
+                returned.push((
+                    row["page_id"].as_i64().unwrap(),
+                    row["image_id"].as_i64().unwrap(),
+                    row.get("rating").unwrap().clone(),
+                ));
+            }
+            let next = &reply["next_cursor"];
+            if next.is_null() {
+                break;
+            }
+            assert!(
+                returned.len() < expected.len(),
+                "cursor after the last result"
+            );
+            let last = rows.last().unwrap();
+            assert_eq!(next["rating_sort"], json!(sort));
+            assert_eq!(next.get("page_rating"), last.get("rating"));
+            assert_eq!(next["image_id"], last["image_id"]);
+            assert_eq!(next["page_id"], last["page_id"]);
+            if next["page_rating"].is_null() && !used_unrated_cursor {
+                let mut missing_score = next.clone();
+                missing_score.as_object_mut().unwrap().remove("page_rating");
+                assert_invalid_arguments(
+                    &mut client,
+                    TOOL,
+                    json!({
+                        "text":query.text,"rating_sort":sort,"cursor":missing_score
+                    }),
+                );
+                used_unrated_cursor = true;
+            }
+            args["cursor"] = next.clone();
+        }
+        assert!(used_unrated_cursor);
+        assert_eq!(
+            returned,
+            expected
+                .iter()
+                .map(|image| (image.page_id(), image.image_id, json!(image.page.rating)))
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    let minimum = SearchQuery {
+        text: "Common-catalog".into(),
+        rating: RatingOptions {
+            sort: RatingSort::Highest,
+            minimum: Some(4),
+        },
+        ..Default::default()
+    };
+    let expected = search
+        .search_images_page_lightweight(&minimum, None, 50, &QueryCancellation::default())
+        .unwrap();
+    let reply = client.call(
+        TOOL,
+        json!({
+            "text":minimum.text,"rating_sort":minimum.rating.sort,"min_rating":4,"limit":50
+        }),
+    );
+    let rows = reply["items"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert_eq!(
+        rows.iter()
+            .map(|image| (image["image_id"].as_i64().unwrap(), image["rating"].clone()))
+            .collect::<Vec<_>>(),
+        expected
+            .items
+            .iter()
+            .map(|image| (image.image_id, json!(image.page.rating)))
+            .collect::<Vec<_>>(),
+    );
+    client.finish();
+}
+
+#[test]
+fn mcp_torrent_rating_and_manual_filters_match_rust_order_counts_and_details() {
+    const TOOL: &str = "archivesift_search_torrents";
+    let fixture = Fixture::new();
+    let (db, storage, records) = seed_search_fixture(&fixture);
+    let search = SearchService::new(db.clone());
+    let (session, token) = fixture.session();
+    session.service().activate(false);
+    let mut client = McpStdio::start(&fixture, &token, MCP_PROTOCOL);
+    for minimum in [None, Some(1), Some(4), Some(5)] {
+        for sort in [RatingSort::Newest, RatingSort::Highest, RatingSort::Lowest] {
+            for not_downloaded_only in [false, true] {
+                for missing_torrent in [false, true] {
+                    let mut query = TorrentQuery {
+                        text: "Common-catalog".into(),
+                        rating: RatingOptions { minimum, sort },
+                        not_downloaded_only,
+                        missing_torrent,
+                        ..Default::default()
+                    };
+                    loop {
+                        let mut args = json!({
+                            "text":query.text,"rating_sort":sort,"not_downloaded_only":not_downloaded_only,
+                            "missing_torrent":missing_torrent,"offset":query.offset
+                        });
+                        if let Some(minimum) = minimum {
+                            args["min_rating"] = json!(minimum);
+                        }
+                        let reply = client.call(TOOL, args);
+                        let expected = search
+                            .search_torrent_summaries(&query, Some(&storage), None)
+                            .unwrap();
+                        let (reference_ids, total) =
+                            search_fixture::reference_ids(&records, &query, true);
+                        assert_eq!(reply["total"], expected.total);
+                        assert_eq!(reply["total"], total);
+                        assert_eq!(reply["offset"], query.offset);
+                        let rows = reply["items"].as_array().unwrap();
+                        assert_eq!(rows.len(), expected.cards.len());
+                        assert_eq!(
+                            rows.iter()
+                                .map(|row| row["page_id"].as_i64().unwrap())
+                                .collect::<Vec<_>>(),
+                            reference_ids
+                        );
+                        for (row, card) in rows.iter().zip(&expected.cards) {
+                            assert_eq!(row.get("rating"), Some(&json!(card.rating)));
+                            assert_eq!(row["is_downloaded"], card.is_downloaded);
+                        }
+                        let next_offset = query.offset + rows.len();
+                        let next = (next_offset < total).then_some(next_offset);
+                        assert_eq!(reply["next_offset"], json!(next));
+                        let Some(next) = next else { break };
+                        assert!(next > query.offset, "page did not advance");
+                        query.offset = next;
+                    }
+                }
+            }
         }
     }
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty());
-    let text = String::from_utf8(output.stdout).unwrap();
-    let replies = text
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(replies.len(), 4);
-    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 10);
-    assert_eq!(
-        replies[2]["result"]["structuredContent"]["application"],
-        "ArchiveSift"
+    for id in [records[0].id, records[5].id] {
+        let card = db.torrent_card(id).unwrap();
+        let details = client.call("archivesift_torrent_details", json!({"page_id":id}));
+        assert_eq!(details.get("rating"), Some(&json!(card.rating)));
+        assert_eq!(details["is_downloaded"], card.is_downloaded);
+    }
+    let empty = client.call(TOOL, json!({"text":"Common-catalog","offset":120}));
+    assert_eq!(empty["total"], 83);
+    assert_eq!(empty["items"], json!([]));
+    assert!(empty["next_offset"].is_null());
+    client.finish();
+}
+
+#[test]
+fn mcp_rejects_malformed_rating_filters_and_cursor_context_before_search() {
+    const IMAGES: &str = "archivesift_search_images";
+    const TORRENTS: &str = "archivesift_search_torrents";
+    let fixture = Fixture::new();
+    SearchService::new(Database::new(&fixture.config.database_path))
+        .set_page_rating(fixture.page_id, Some(5))
+        .unwrap();
+    let (session, token) = fixture.session();
+    session.service().activate(false);
+    let mut client = McpStdio::start(&fixture, &token, MCP_PROTOCOL);
+    for tool in [IMAGES, TORRENTS] {
+        for minimum in [json!(0), json!(6), json!(3.5), json!("4"), Value::Null] {
+            assert_invalid_arguments(&mut client, tool, json!({"min_rating":minimum}));
+        }
+        for sort in [json!("random"), json!(4)] {
+            assert_invalid_arguments(&mut client, tool, json!({"rating_sort":sort}));
+        }
+        assert_invalid_arguments(&mut client, tool, json!({"surprise":true}));
+    }
+    assert_invalid_arguments(&mut client, TORRENTS, json!({"not_downloaded_only":"true"}));
+    let first = client.call(IMAGES, json!({"rating_sort":"highest","limit":1}));
+    let cursor = first["next_cursor"].clone();
+    assert_eq!(cursor["page_rating"], 5);
+    assert_invalid_arguments(
+        &mut client,
+        IMAGES,
+        json!({"rating_sort":"lowest","cursor":cursor}),
     );
-    assert_eq!(replies[3]["result"]["isError"], true);
-    assert!(!text.contains(token.as_str()));
-    assert!(!text.contains("test-fixture-private-value"));
-    assert_eq!(fixture.queue.snapshot_light().pending_total, 0);
+    assert_invalid_arguments(&mut client, IMAGES, json!({"cursor":cursor}));
+    for key in ["rating_sort", "page_rating"] {
+        let mut cursor = cursor.clone();
+        cursor.as_object_mut().unwrap().remove(key);
+        assert_invalid_arguments(
+            &mut client,
+            IMAGES,
+            json!({"rating_sort":"highest","cursor":cursor}),
+        );
+    }
+    for score in [json!(0), json!(6), json!(2.5), json!("3")] {
+        let mut cursor = cursor.clone();
+        cursor["page_rating"] = score;
+        assert_invalid_arguments(
+            &mut client,
+            IMAGES,
+            json!({"rating_sort":"highest","cursor":cursor}),
+        );
+    }
+    let mut unknown_field = cursor.clone();
+    unknown_field["extra"] = json!(true);
+    assert_invalid_arguments(
+        &mut client,
+        IMAGES,
+        json!({"rating_sort":"highest","cursor":unknown_field}),
+    );
+
+    let mut newest = client.call(IMAGES, json!({"limit":1}))["next_cursor"].take();
+    newest["page_rating"] = Value::Null;
+    assert_invalid_arguments(
+        &mut client,
+        IMAGES,
+        json!({"rating_sort":"newest","cursor":newest}),
+    );
+
+    fs::rename(
+        &fixture.config.download_folder,
+        fixture._root.path().join("unavailable-media"),
+    )
+    .unwrap();
+    let error = client.call_raw(TORRENTS, json!({"missing_torrent":true}));
+    assert_eq!(error["result"]["isError"], true);
+    let body = &error["result"]["structuredContent"];
+    assert_eq!(
+        *body,
+        json!({"error":{"code":"operation_failed","message":ErrorCode::OperationFailed.message()}})
+    );
+    assert_eq!(
+        error["result"]["content"][0]["text"].as_str().unwrap(),
+        body.to_string()
+    );
+    client.finish();
+}
+
+#[test]
+fn local_agent_waits_for_a_request_after_accepting_the_connection() {
+    let fixture = Fixture::new();
+    let (session, token) = fixture.session();
+    session.service().activate(false);
+    let endpoint: Value = serde_json::from_slice(
+        &fs::read(transport::endpoint_path(&fixture.profile).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut stream = std::net::TcpStream::connect(endpoint["address"].as_str().unwrap()).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let request = Request {
+        protocol_version: PROTOCOL_VERSION,
+        instance_id: endpoint["instance_id"].as_str().unwrap().into(),
+        token: token.to_string(),
+        tool: "archivesift_status".into(),
+        arguments: json!({}),
+    };
+    writeln!(stream, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let response: Response = serde_json::from_str(&response).unwrap();
+    assert_eq!(response.error, None);
+    assert_eq!(response.result.unwrap()["grants"]["read"], true);
 }
 
 #[test]
@@ -470,12 +1163,23 @@ fn missing_destination_and_unavailable_library_return_safe_actionable_errors() {
     );
     assert_eq!(response.error, Some(ErrorCode::DestinationNotConfigured));
     assert_eq!(fixture.queue.snapshot_light().pending_total, 0);
-    let response = fixture.call(&token, "archivesift_search_images", json!({}));
-    assert_eq!(response.error, Some(ErrorCode::LibraryUnavailable));
-    assert!(!serde_json::to_string(&response)
-        .unwrap()
-        .contains("missing-fixture-library"));
-    assert!(!std::path::Path::new(&fixture.config.database_path).exists());
+    for tool in ["archivesift_search_images", "archivesift_search_torrents"] {
+        let response = fixture.call(&token, tool, json!({}));
+        assert_eq!(response.error, Some(ErrorCode::LibraryUnavailable));
+        assert!(!serde_json::to_string(&response)
+            .unwrap()
+            .contains("missing-fixture-library"));
+        assert!(!std::path::Path::new(&fixture.config.database_path).exists());
+    }
+    session.service().set_library_edit_permission(true);
+    for (tool, arguments) in [
+        (SET_RATING, json!({"page_id":1,"rating":5})),
+        (SET_DOWNLOADED, json!({"page_id":1,"is_downloaded":true})),
+    ] {
+        let response = fixture.call(&token, tool, arguments);
+        assert_eq!(response.error, Some(ErrorCode::LibraryUnavailable));
+        assert!(!std::path::Path::new(&fixture.config.database_path).exists());
+    }
 }
 
 #[test]

@@ -1,8 +1,11 @@
 use std::path::Path;
 
 use crate::db::{Database, QueryCancellation};
-use crate::error::SearchServiceError;
-use crate::models::{DeleteMode, SearchCursor, SearchImageResult, SearchQuery, SearchResultPage};
+use crate::error::{LibraryError, SearchServiceError};
+use crate::models::{
+    DeleteMode, SearchCursor, SearchImageResult, SearchQuery, SearchResultPage, TorrentQuery,
+    TorrentSummaryPage,
+};
 use crate::AppResult;
 
 pub struct SearchService {
@@ -14,6 +17,8 @@ impl SearchService {
         Self { database }
     }
 
+    /// Returns at most the first 500 image results. To read more, use
+    /// [`search_images_page`](Self::search_images_page) with its cursor.
     pub fn search_images(&self, query: &SearchQuery) -> AppResult<Vec<SearchImageResult>> {
         self.ensure_database_initialized()?;
         self.database
@@ -21,6 +26,30 @@ impl SearchService {
             .map_err(|source| self.query_failed("search_images", source))
     }
 
+    /// Returns a page of images. The requested page size is clamped to 1–500.
+    /// Reuse the query and pass `next_cursor` to continue.
+    ///
+    /// ```
+    /// use archive_sift::{db::Database, models::SearchQuery, services::SearchService, AppResult};
+    ///
+    /// # fn main() -> AppResult<()> {
+    /// let library = tempfile::tempdir()?;
+    /// let search = SearchService::new(Database::new(library.path().join("library.sqlite3")));
+    /// let query = SearchQuery::default();
+    /// let mut cursor = None;
+    /// loop {
+    ///     let page = search.search_images_page(&query, cursor.as_ref(), 100)?;
+    ///     for image in page.items {
+    ///         println!("{}", image.image_id);
+    ///     }
+    ///     cursor = page.next_cursor;
+    ///     if cursor.is_none() {
+    ///         break;
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn search_images_page(
         &self,
         query: &SearchQuery,
@@ -44,6 +73,57 @@ impl SearchService {
         self.database
             .search_images_page_lightweight(query, cursor, page_size, cancellation)
             .map_err(|source| self.query_failed("search_images_page_lightweight", source))
+    }
+
+    /// Returns up to 40 torrent cards starting at `query.offset` and the total
+    /// number of cards that match the filters.
+    ///
+    /// For `missing_torrent`, `root: None` checks saved attachment records.
+    /// Passing a root checks for a usable, nonempty local torrent file. An
+    /// unavailable root returns [`LibraryError::StorageUnavailable`] for this
+    /// filter. A minimum rating must be between 1 and 5.
+    pub fn search_torrent_summaries(
+        &self,
+        query: &TorrentQuery,
+        root: Option<&Path>,
+        cancel: Option<&QueryCancellation>,
+    ) -> Result<TorrentSummaryPage, LibraryError> {
+        if query
+            .rating
+            .minimum
+            .is_some_and(|minimum| !(1..=5).contains(&minimum))
+        {
+            return Err(LibraryError::InvalidMinimumRating);
+        }
+        if cancel.is_some_and(QueryCancellation::is_cancelled) {
+            return Err(LibraryError::Cancelled);
+        }
+        self.database
+            .initialize()
+            .map_err(LibraryError::from_database_error)?;
+        self.database
+            .search_torrent_summaries_with_storage(query, root, cancel)
+            .map_err(LibraryError::from_database_error)
+    }
+
+    /// Sets the page's rating to 1–5 stars or clears it with `None`.
+    /// Applying the same value again succeeds.
+    pub fn set_page_rating(&self, page_id: i64, rating: Option<u8>) -> Result<(), LibraryError> {
+        self.database
+            .set_page_rating(page_id, rating)
+            .map_err(LibraryError::from_database_error)
+    }
+
+    /// Sets a torrent's manual download flag. Applying the same value again succeeds.
+    /// A page without a torrent card returns [`LibraryError::TorrentNotFound`].
+    pub fn set_torrent_downloaded(
+        &self,
+        page_id: i64,
+        is_downloaded: bool,
+    ) -> Result<(), LibraryError> {
+        self.database
+            .set_torrent_downloaded(page_id, is_downloaded)
+            .map_err(LibraryError::from_database_error)
     }
 
     pub fn load_images_by_ids(&self, image_ids: &[i64]) -> AppResult<Vec<SearchImageResult>> {

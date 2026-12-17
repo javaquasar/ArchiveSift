@@ -20,6 +20,11 @@ pub use demo::DemoSiteScraper;
 /// to add support for a new site. The registry routes each URL to the first
 /// scraper whose [`supports_url`](ContentScraper::supports_url) returns `true`.
 pub trait ContentScraper: Send + Sync {
+    /// Returns an offline parser for an installed Wasm extension.
+    fn archived_page_parser(&self) -> Option<extensions::archived_page::ArchivedPageParser<'_>> {
+        None
+    }
+
     fn extension_id(&self) -> Option<&str> {
         None
     }
@@ -43,6 +48,16 @@ pub trait ContentScraper: Send + Sync {
         _image_origins: &'a [String],
     ) -> Pin<Box<dyn Future<Output = AppResult<ScrapedItem>> + Send + 'a>> {
         self.scrape_content_configured(url, settings)
+    }
+
+    fn scrape_browser_content<'a>(
+        &'a self,
+        _url: &'a str,
+        _html: &'a str,
+        _settings: Option<&'a serde_json::Value>,
+        _image_origins: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = AppResult<ScrapedItem>> + Send + 'a>> {
+        Box::pin(async { Err("This scraper does not support browser page import.".into()) })
     }
 
     fn scrape_listing_configured<'a>(
@@ -304,11 +319,24 @@ impl RegistryProvider {
         self.0.write().unwrap_or_else(|p| p.into_inner()).settings = Some(settings);
     }
     pub fn for_job(&self, config: &mut crate::app::AppConfig) -> ScraperRegistry {
+        self.with_current(|registry, settings| {
+            if let Some(settings) = settings {
+                config.extension_settings = settings.clone();
+            }
+            registry.clone()
+        })
+    }
+    // Keep an installed-parser identity check and its database write in the
+    // same publication interval. The callback must stay synchronous and short.
+    pub(crate) fn with_current<T>(
+        &self,
+        use_registry: impl FnOnce(
+            &ScraperRegistry,
+            Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+        ) -> T,
+    ) -> T {
         let state = self.0.read().unwrap_or_else(|p| p.into_inner());
-        if let Some(settings) = &state.settings {
-            config.extension_settings = settings.clone();
-        }
-        state.registry.clone()
+        use_registry(&state.registry, state.settings.as_ref())
     }
     pub(crate) fn publish_with_settings(
         &self,
@@ -321,13 +349,19 @@ impl RegistryProvider {
         };
     }
 }
+static GLOBAL_REGISTRY: OnceLock<RegistryProvider> = OnceLock::new();
+
 pub fn global_registry() -> &'static RegistryProvider {
-    static REGISTRY: OnceLock<RegistryProvider> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
+    GLOBAL_REGISTRY.get_or_init(|| {
         RegistryProvider::new(ScraperRegistry::with_extensions_from(
             &extensions::default_plugin_directory(),
         ))
     })
+}
+
+#[cfg(test)]
+pub(crate) fn global_registry_initialized() -> bool {
+    GLOBAL_REGISTRY.get().is_some()
 }
 
 /// Registers the public scrapers that are safe to ship in the open-source build.
@@ -448,9 +482,10 @@ mod tests {
     }
 
     #[test]
-    fn all_scrapers_registry_reuses_the_same_startup_snapshot() {
-        let registry = ScraperRegistry::with_all_scrapers();
-        let clone = ScraperRegistry::with_all_scrapers();
+    fn registry_provider_reuses_the_same_snapshot_until_publication() {
+        let provider = RegistryProvider::new(ScraperRegistry::with_public_scrapers());
+        let registry = provider.snapshot();
+        let clone = provider.snapshot();
 
         assert!(registry
             .supports_url("https://demo.example.test/demo-site/galleries/summer-escape-001/"));

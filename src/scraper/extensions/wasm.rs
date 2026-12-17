@@ -30,6 +30,17 @@ pub struct WasmBackend {
     limits: Limits,
 }
 
+#[derive(Debug)]
+pub(super) struct WasmFuelExhausted(String);
+
+impl std::fmt::Display for WasmFuelExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WasmFuelExhausted {}
+
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -163,7 +174,17 @@ impl WasmBackend {
         let input = input.into();
         let result = guest
             .call_execute(&mut store, &input)
-            .map_err(|error| format!("WASM execution failed: {error:#}"))?
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+                let message = format!("WASM execution failed: {error:#}");
+                if matches!(
+                    error.downcast_ref::<wasmtime::Trap>(),
+                    Some(wasmtime::Trap::OutOfFuel)
+                ) {
+                    WasmFuelExhausted(message).into()
+                } else {
+                    message.into()
+                }
+            })?
             .map_err(|error| format!("WASM plugin: {error}"))?;
         Ok(result.into())
     }

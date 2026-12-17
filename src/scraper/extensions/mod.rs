@@ -1,5 +1,6 @@
 //! Manifest discovery, permission enforcement, and adapters for both runtimes.
 pub mod accounts;
+pub mod archived_page;
 mod broker;
 mod compilation_cache;
 mod credentials;
@@ -28,10 +29,13 @@ use crate::models::{
 };
 use crate::scraper::{ContentScraper, ScraperRegistry};
 use crate::AppResult;
+use archived_page::ArchivedPageParser;
 use broker::HttpBroker;
 use manifest::{PluginManifest, RuntimeKind};
 use process::{ProcessBackend, ProcessSession};
 use wasm::WasmBackend;
+
+const MAX_CONTINUATION_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ExtensionStatus {
@@ -111,7 +115,7 @@ impl ExtensionScraper {
     }
 
     async fn run(&self, operation: Operation, url: &str) -> AppResult<Output> {
-        self.run_configured(operation, url, None, &[]).await
+        self.run_configured(operation, url, None, &[], None).await
     }
 
     async fn run_configured(
@@ -120,6 +124,7 @@ impl ExtensionScraper {
         url: &str,
         values: Option<&serde_json::Value>,
         image_origins: &[String],
+        browser_html: Option<&str>,
     ) -> AppResult<Output> {
         let values = self.settings.effective(values)?;
         let values = self.settings.guest_settings(&values);
@@ -132,7 +137,7 @@ impl ExtensionScraper {
         }
         tokio::time::timeout(
             Duration::from_millis(self.manifest.limits.timeout_ms),
-            self.run_steps(operation, url, &values, image_origins),
+            self.run_steps(operation, url, &values, image_origins, browser_html),
         )
         .await
         .map_err(|_| "extension execution timed out")?
@@ -144,6 +149,7 @@ impl ExtensionScraper {
         url: &str,
         settings: &serde_json::Value,
         image_origins: &[String],
+        browser_html: Option<&str>,
     ) -> AppResult<Output> {
         let mut process = match &self.backend {
             Backend::Process(process) => {
@@ -161,6 +167,8 @@ impl ExtensionScraper {
         let mut raw_html = String::new();
         let mut total_response_bytes = 0;
         let mut fetched_first_response = false;
+        let from_browser = browser_html.is_some();
+        let mut browser_html = browser_html;
         let mut image_issues = Vec::new();
         for _ in 0..self.manifest.limits.max_steps {
             let action = match &self.backend {
@@ -174,7 +182,7 @@ impl ExtensionScraper {
                     if request
                         .state
                         .as_ref()
-                        .is_some_and(|state| state.len() > 64 * 1024)
+                        .is_some_and(|state| state.len() > MAX_CONTINUATION_BYTES)
                     {
                         return Err("extension continuation state exceeds its limit".into());
                     }
@@ -184,7 +192,26 @@ impl ExtensionScraper {
                         viewer |= marker && h.value == "1";
                         !marker
                     });
-                    let response = if viewer
+                    let response = if let Some(html) = browser_html.take() {
+                        self.manifest.allowed_url(&request.url)?;
+                        if operation != Operation::Content
+                            || viewer
+                            || request.method != HttpMethod::Get
+                            || request.body.is_some()
+                            || request.url != url
+                            || html.len() > self.manifest.limits.max_response_bytes
+                        {
+                            return Err(
+                                "Browser HTML does not match the extension page request.".into()
+                            );
+                        }
+                        HttpResponse {
+                            url: url.to_owned(),
+                            status: 200,
+                            content_type: Some("text/html; charset=utf-8".into()),
+                            body: html.to_owned(),
+                        }
+                    } else if viewer
                         && operation == Operation::Content
                         && fetched_first_response
                         && request.method == HttpMethod::Get
@@ -223,7 +250,7 @@ impl ExtensionScraper {
                     if total_response_bytes > 8 * 1024 * 1024 {
                         return Err("extension exceeded total HTTP response budget".into());
                     }
-                    if !fetched_first_response && operation == Operation::Content {
+                    if !fetched_first_response && operation == Operation::Content && !from_browser {
                         raw_html = response.body.clone();
                     }
                     fetched_first_response = true;
@@ -236,9 +263,12 @@ impl ExtensionScraper {
                     };
                 }
                 Action::Content(content) if operation == Operation::Content => {
+                    if browser_html.is_some() {
+                        return Err("The extension did not use the browser page.".into());
+                    }
                     return self
                         .convert_content(content, url, raw_html, image_origins, image_issues)
-                        .map(Output::Content)
+                        .map(Output::Content);
                 }
                 Action::Listing(listing) if operation == Operation::Listing => {
                     return self.convert_listing(listing, url).map(Output::Listing)
@@ -257,10 +287,11 @@ impl ExtensionScraper {
     ) -> AppResult<Option<String>> {
         if self.settings.schema.value()["x-archivesift-delivery"] == "state-v1" {
             Ok(Some(
-                archive_sift_scraper_api::settings_schema::settings_state_with_image_origins(
+                archive_sift_scraper_api::settings_schema::settings_state_with_host_features(
                     settings,
                     state,
                     image_origins,
+                    &["deferred_image_viewers"],
                 )?,
             ))
         } else {
@@ -422,6 +453,13 @@ fn resolve_reference_url(base: &str, value: &str) -> AppResult<String> {
 }
 
 impl ContentScraper for ExtensionScraper {
+    fn archived_page_parser(&self) -> Option<ArchivedPageParser<'_>> {
+        match &self.backend {
+            Backend::Wasm(wasm) => Some(ArchivedPageParser::new(self, wasm)),
+            Backend::Process(_) => None,
+        }
+    }
+
     fn search_filter_schema(
         &self,
     ) -> Option<&archive_sift_scraper_api::search_filters::SearchFilterSchema> {
@@ -447,7 +485,24 @@ impl ContentScraper for ExtensionScraper {
     ) -> Pin<Box<dyn Future<Output = AppResult<ScrapedItem>> + Send + 'a>> {
         Box::pin(async move {
             match self
-                .run_configured(Operation::Content, url, settings, image_origins)
+                .run_configured(Operation::Content, url, settings, image_origins, None)
+                .await?
+            {
+                Output::Content(content) => Ok(content),
+                _ => unreachable!(),
+            }
+        })
+    }
+    fn scrape_browser_content<'a>(
+        &'a self,
+        url: &'a str,
+        html: &'a str,
+        settings: Option<&'a serde_json::Value>,
+        image_origins: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = AppResult<ScrapedItem>> + Send + 'a>> {
+        Box::pin(async move {
+            match self
+                .run_configured(Operation::Content, url, settings, image_origins, Some(html))
                 .await?
             {
                 Output::Content(content) => Ok(content),
@@ -462,7 +517,7 @@ impl ContentScraper for ExtensionScraper {
     ) -> Pin<Box<dyn Future<Output = AppResult<ListingPage>> + Send + 'a>> {
         Box::pin(async move {
             match self
-                .run_configured(Operation::Listing, url, settings, &[])
+                .run_configured(Operation::Listing, url, settings, &[], None)
                 .await?
             {
                 Output::Listing(listing) => Ok(listing),

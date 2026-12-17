@@ -16,6 +16,12 @@ use crate::services::ThumbnailService;
 use crate::ui::ConsoleUi;
 use crate::AppResult;
 
+enum PageInput<'a> {
+    Remote,
+    ImagesOnly,
+    Browser(&'a str),
+}
+
 pub struct ContentDownloadService<
     R = ScraperRegistry,
     D = Database,
@@ -88,6 +94,23 @@ impl
         source_url: &str,
     ) -> AppResult<Vec<String>> {
         self.run_page(config, source_url, true).await
+    }
+
+    pub(crate) async fn import_browser_page(
+        &self,
+        config: &AppConfig,
+        source_url: &str,
+        html: &str,
+    ) -> AppResult<()> {
+        self.database.initialize()?;
+        let scraper = self
+            .scraper_registry
+            .scraper_for_url(source_url)
+            .filter(|scraper| scraper.classify_url(source_url) == PageKind::Content)
+            .ok_or("Enable a content extension for this browser page.")?;
+        self.process_content_url(scraper, config, source_url, PageInput::Browser(html))
+            .await
+            .map(|_| ())
     }
 
     pub(crate) async fn download_torrent_file(
@@ -181,7 +204,12 @@ impl
             }
             PageKind::Listing => self.process_listing_url(scraper, config, source_url).await,
             PageKind::Content | PageKind::Unknown => {
-                self.process_content_url(scraper, config, source_url, images_only)
+                let input = if images_only {
+                    PageInput::ImagesOnly
+                } else {
+                    PageInput::Remote
+                };
+                self.process_content_url(scraper, config, source_url, input)
                     .await
             }
         }
@@ -225,8 +253,10 @@ impl
         scraper: &dyn crate::scraper::ContentScraper,
         config: &AppConfig,
         source_url: &str,
-        images_only: bool,
+        input: PageInput<'_>,
     ) -> AppResult<Vec<String>> {
+        let images_only = matches!(input, PageInput::ImagesOnly);
+        let from_browser = matches!(input, PageInput::Browser(_));
         let extension_id = scraper.extension_id();
         let settings = extension_id.and_then(|id| config.extension_settings.get(id));
         if extension_id.is_some() {
@@ -237,9 +267,25 @@ impl
             .map(|id| self.database.image_origin_grants(id))
             .transpose()?
             .unwrap_or_default();
-        let mut page = scraper
-            .scrape_content_with_image_origins(source_url, settings, &grants)
-            .await?;
+        let mut page = match input {
+            PageInput::Browser(html) => {
+                let mut page = scraper
+                    .scrape_browser_content(source_url, html, settings, &grants)
+                    .await?;
+                if page.page_url != source_url {
+                    return Err(
+                        "The extension returned a different page for the browser import.".into(),
+                    );
+                }
+                page.raw_html.clear();
+                page
+            }
+            _ => {
+                scraper
+                    .scrape_content_with_image_origins(source_url, settings, &grants)
+                    .await?
+            }
+        };
         if images_only && page.page_url != source_url {
             if crate::db::collection_url_alternate(source_url).as_deref() != Some(&page.page_url) {
                 return Err(
@@ -250,6 +296,7 @@ impl
         }
         let _lease = self.lock_page(&page.page_url).await?;
         let mut permission_issues = take_image_access_issues(&mut page);
+        let viewers = super::image_viewers::take_viewers(&mut page.attributes)?;
         let image_sections = take_image_sections(&mut page);
         self.log_content_discovery(&page);
 
@@ -257,6 +304,13 @@ impl
             self.database.upsert_repair_images(&page)?
         } else {
             self.database.upsert_scraped_item(&page)?
+        };
+        let staged_viewers = match (extension_id, viewers) {
+            (Some(id), Some(viewers)) => {
+                self.database
+                    .stage_image_viewers(persisted.page_id, id, &viewers)?
+            }
+            _ => Vec::new(),
         };
         if let Some(id) = extension_id.filter(|_| !permission_issues.is_empty()) {
             self.database.update_image_access_issues(
@@ -334,8 +388,37 @@ impl
                 &mut permission_issues,
             )
             .await;
+        let attachment_result = if images_only || from_browser {
+            Ok(())
+        } else {
+            super::attachments::download(
+                &page,
+                persisted.page_id,
+                scraper,
+                &self.database,
+                &self.base_dir,
+            )
+            .await
+        };
+        let has_viewers = !staged_viewers.is_empty();
+        let viewer_result = match (extension_id, restricted_client.as_ref()) {
+            (Some(id), Some(client)) if has_viewers => {
+                self.download_deferred_images(
+                    config,
+                    &page,
+                    persisted.page_id,
+                    id,
+                    staged_viewers,
+                    client,
+                    &mut permission_issues,
+                )
+                .await
+            }
+            _ => Ok(()),
+        };
+        let image_result = image_result.and(viewer_result);
         if let Some(id) = extension_id {
-            let replace = image_result.is_ok() && !page.images.is_empty();
+            let replace = image_result.is_ok() && (!page.images.is_empty() || has_viewers);
             if replace || !permission_issues.is_empty() {
                 self.database.update_image_access_issues(
                     persisted.page_id,
@@ -349,15 +432,6 @@ impl
         if images_only {
             return image_result.map(|()| Vec::new());
         }
-        let attachment_result = super::attachments::download(
-            &page,
-            persisted.page_id,
-            scraper,
-            &self.database,
-            &self.base_dir,
-        )
-        .await;
-
         match (image_result, attachment_result) {
             (Ok(()), result) => result?,
             (Err(error), Ok(())) => return Err(error),
@@ -371,6 +445,130 @@ impl
         }
 
         Ok(vec![])
+    }
+
+    async fn download_deferred_images(
+        &self,
+        config: &AppConfig,
+        page: &ScrapedItem,
+        page_id: i64,
+        extension_id: &str,
+        viewers: Vec<(super::image_viewers::ImageViewer, Option<String>)>,
+        client: &OriginRestrictedClient,
+        permission_issues: &mut Vec<ImageAccessIssue>,
+    ) -> AppResult<()> {
+        let total = viewers.len();
+        let parallelism = config.effective_concurrent_image_downloads();
+        let results = stream::iter(viewers)
+            .map(|(viewer, cached)| async move {
+                let resolution = match cached {
+                    Some(url) => Ok(url),
+                    None => super::image_viewers::resolve(client, &viewer).await,
+                };
+                (viewer, resolution)
+            })
+            .buffered(parallelism.clamp(1, 4))
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut ready = Vec::new();
+        let mut failures = 0;
+        let mut cause = None;
+        for (viewer, result) in results {
+            match result {
+                Ok(original) => ready.push((viewer, original)),
+                Err(error) => {
+                    if let Some(permission) = error.downcast_ref::<ImagePermissionRequired>() {
+                        let mut issue = permission.0.clone();
+                        if issue.reason == "download" {
+                            issue.reason = "viewer";
+                        }
+                        permission_issues.push(issue);
+                    } else {
+                        failures += 1;
+                        // Viewer URL query strings can carry signed resource parameters.
+                        cause.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        self.database
+            .save_resolved_image_viewers(page_id, extension_id, &ready)?;
+
+        if !ready.is_empty() {
+            let mut originals = ScrapedItem {
+                site_key: page.site_key.clone(),
+                page_url: page.page_url.clone(),
+                title: page.title.clone(),
+                raw_html: String::new(),
+                images: Vec::new(),
+                attributes: Vec::new(),
+            };
+            let mut sections = HashMap::new();
+            let mut seen = HashSet::new();
+            for (viewer, url) in ready {
+                if seen.insert(url.clone()) {
+                    if let Some(section) = viewer.section {
+                        sections.insert(url.clone(), section);
+                    }
+                    originals.images.push(ScrapedImage {
+                        preview_url: viewer.preview_url.filter(|preview| preview != &url),
+                        source_url: url,
+                        alt_text: None,
+                        width: None,
+                        height: None,
+                        sort_order: viewer.sort_order,
+                        local_file_path: None,
+                    });
+                }
+            }
+            let persisted = self.database.upsert_repair_images(&originals)?;
+            let sections: HashMap<_, _> = sections
+                .into_iter()
+                .filter_map(|(url, section)| {
+                    persisted
+                        .image_ids_by_url
+                        .get(&url)
+                        .map(|id| (*id, section))
+                })
+                .collect();
+            if !sections.is_empty() {
+                let library = super::torrent_library::TorrentLibrary::new(
+                    self.database.clone(),
+                    self.base_dir.clone(),
+                );
+                let sections_for_move = sections.clone();
+                tokio::task::spawn_blocking(move || {
+                    library.organize_image_sections_locked(page_id, &sections_for_move)
+                })
+                .await??;
+            }
+            let downloads = self.build_download_requests(
+                &originals,
+                page_id,
+                &persisted.image_ids_by_url,
+                &sections,
+                true,
+            )?;
+            self.execute_downloads(
+                downloads,
+                parallelism,
+                Some(client),
+                true,
+                permission_issues,
+            )
+            .await?;
+        }
+
+        if let Some(cause) = cause {
+            return Err(crate::error::IncompleteImages {
+                failed: failures,
+                total,
+                cause,
+            }
+            .into());
+        }
+        Ok(())
     }
 
     fn log_content_discovery(&self, page: &ScrapedItem) {
@@ -1859,7 +2057,7 @@ mod tests {
                 root.path().join("thumbs"),
             );
             let error = service
-                .process_content_url(&scraper, &config, &page.page_url, false)
+                .process_content_url(&scraper, &config, &page.page_url, PageInput::Remote)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -1971,7 +2169,7 @@ mod tests {
                 result
             } else {
                 service
-                    .process_content_url(&scraper, &config, &page.page_url, false)
+                    .process_content_url(&scraper, &config, &page.page_url, PageInput::Remote)
                     .await
             };
             if attachment_fails {
